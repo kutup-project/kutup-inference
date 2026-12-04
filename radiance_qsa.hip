@@ -24,6 +24,7 @@
 namespace py = pybind11;
 
 typedef unsigned int uint4_t __attribute__((ext_vector_type(4)));
+typedef int          int2_t  __attribute__((ext_vector_type(2)));
 typedef __bf16 v8bf __attribute__((ext_vector_type(8)));
 typedef float  v8f  __attribute__((ext_vector_type(8)));
 typedef float  v2f  __attribute__((ext_vector_type(2)));
@@ -461,8 +462,568 @@ static void launch_qsa_sparse_fp8(
   }
 }
 
+// ===========================================================================
+// Native gfx1201 FP8-WMMA QSA Indexer Scorer (qsa_paged_mqa_logits)
+//
+// Scores Q[M, 4, 128] FP8 x K_cache[pages, page_size, 1, 128] FP8 -> logits[M, cols] FP32
+//   logits[r, c] = (sum_{h=0..3} max(Q[r,h] . K[c], 0)) / score_divisor
+//
+// Stacks 4 queries x 4 heads = 16 rows per v_wmma_f32_16x16x16_fp8_fp8_w32_gfx12 (325 TFLOP/s):
+// all 4 heads of each query land in 4 contiguous registers of the SAME lane -> pure in-register
+// ReLU + sum, zero shuffles, zero LDS reduction, 0 VGPR spills, 4 waves/SIMD occupancy.
+// ===========================================================================
+
+static __device__ __forceinline__ v8f wmma_fp8(int2_t a, int2_t b, v8f c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+}
+
+// Small-M / Decode: BM=16 queries (64 rows), BN=128 cols, 4 waves (2 blocks/CU, 27.4 KB LDS)
+template <bool QPOS_I64>
+__global__ __launch_bounds__(128) void qsa_mqa_fp8_small_m_kernel(
+    const uint8_t *__restrict__ q_ptr,
+    const uint8_t *__restrict__ k_cache,
+    const int32_t *__restrict__ page_table,
+    const int32_t *__restrict__ token_to_req,
+    const void    *__restrict__ query_positions,
+    const int32_t *__restrict__ seq_lengths,
+    int32_t       *__restrict__ visible_blocks,
+    float         *__restrict__ logits,
+    int64_t stride_q_row, int64_t stride_q_head,
+    int64_t stride_k_block, int64_t stride_k_tok,
+    int64_t stride_tbl_req, int64_t stride_logits_row,
+    int num_rows, int columns, int num_pages, int num_reqs,
+    int page_size, int table_width, int compress_ratio, float inv_divisor) {
+  constexpr int BM = 16;
+  constexpr int BN = 128;
+  constexpr int D = 128;
+  constexpr int STR = D + 8; // 136 B = 34 dwords (0 bank conflicts on b64!)
+
+  __shared__ uint8_t sQ[BM * 4 * STR]; // 8,704 B
+  __shared__ uint8_t sK[BN * STR];     // 17,408 B
+  __shared__ int32_t sReq[BM];
+  __shared__ int32_t sVis[BM];
+  __shared__ int64_t sKOff[BN];
+  __shared__ uint8_t sKValid[BN];
+  __shared__ int32_t sMaxVis;
+  __shared__ int32_t sReqMin;
+  __shared__ int32_t sReqMax;
+
+  const int row0 = blockIdx.x * BM;
+  const int col0 = blockIdx.y * BN;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int col = lane & 15;
+  const int kb8 = (lane >> 4) * 8;
+  const int m_pair = (lane >> 4) * 2;
+
+  const int active_rows = min(BM, num_rows - row0);
+  if (active_rows <= 0) return;
+
+  if (tid < BM) {
+    int req = -1;
+    int vis = 0;
+    if (tid < active_rows) {
+      req = token_to_req[row0 + tid];
+      if (req >= 0 && req < num_reqs) {
+        int64_t qpos = QPOS_I64
+            ? reinterpret_cast<const int64_t *>(query_positions)[row0 + tid]
+            : (int64_t)reinterpret_cast<const int32_t *>(query_positions)[row0 + tid];
+        int slen = seq_lengths[req];
+        int v1 = (qpos >= 0) ? (int)((qpos + 1) / compress_ratio) : 0;
+        int v2 = (slen > 0) ? (slen / compress_ratio) : 0;
+        vis = v1 < v2 ? v1 : v2;
+        if (vis < 0) vis = 0;
+      } else {
+        req = -1;
+      }
+      if (blockIdx.y == 0) {
+        visible_blocks[row0 + tid] = vis;
+      }
+    }
+    sReq[tid] = req;
+    sVis[tid] = vis;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int mv = 0, rmin = num_reqs, rmax = -1;
+    for (int i = 0; i < active_rows; ++i) {
+      if (sVis[i] > mv) mv = sVis[i];
+      int r = sReq[i];
+      if (r >= 0) {
+        if (r < rmin) rmin = r;
+        if (r > rmax) rmax = r;
+      }
+    }
+    sMaxVis = mv;
+    sReqMin = rmin;
+    sReqMax = rmax;
+  }
+  __syncthreads();
+
+  if (col0 >= sMaxVis) return;
+
+  const int num_groups = (active_rows + 3) >> 2;
+  const int r_grp = tid >> 3;
+  const int d_off = (tid & 7) * 16;
+
+  const int q_total_rows = num_groups * 16;
+  for (int qr = r_grp; qr < q_total_rows; qr += 16) {
+    const int qi = qr >> 2;
+    const int qh = qr & 3;
+    uint2 *dst = reinterpret_cast<uint2 *>(sQ + qr * STR + d_off);
+    if (qi < active_rows) {
+      const uint4_t v = *reinterpret_cast<const uint4_t *>(
+          q_ptr + (int64_t)(row0 + qi) * stride_q_row + (int64_t)qh * stride_q_head + d_off);
+      dst[0] = make_uint2(v[0], v[1]);
+      dst[1] = make_uint2(v[2], v[3]);
+    } else {
+      dst[0] = make_uint2(0u, 0u);
+      dst[1] = make_uint2(0u, 0u);
+    }
+  }
+
+  const int req_min = sReqMin;
+  const int req_max = sReqMax;
+  const bool single_req = (req_min == req_max && req_min >= 0);
+
+  auto run_for_req = [&](int cur_req, bool write_all) {
+    const int c = col0 + tid;
+    int valid = 0;
+    int64_t koff = 0;
+    if (c < columns) {
+      const int lpage = c / page_size;
+      const int poff  = c - lpage * page_size;
+      if (lpage < table_width) {
+        const int32_t ppage = page_table[(int64_t)cur_req * stride_tbl_req + lpage];
+        if (ppage >= 0 && ppage < num_pages) {
+          valid = 1;
+          koff = (int64_t)ppage * stride_k_block + (int64_t)poff * stride_k_tok;
+        }
+      }
+    }
+    sKValid[tid] = (uint8_t)valid;
+    sKOff[tid] = koff;
+    __syncthreads();
+
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+      const int kr = it * 16 + r_grp;
+      uint2 *dst = reinterpret_cast<uint2 *>(sK + kr * STR + d_off);
+      if (sKValid[kr]) {
+        const uint4_t kv = *reinterpret_cast<const uint4_t *>(k_cache + sKOff[kr] + d_off);
+        dst[0] = make_uint2(kv[0], kv[1]);
+        dst[1] = make_uint2(kv[2], kv[3]);
+      } else {
+        dst[0] = make_uint2(0u, 0u);
+        dst[1] = make_uint2(0u, 0u);
+      }
+    }
+    __syncthreads();
+
+    const int n0 = wave * 32;
+    const int gc0 = col0 + n0 + col;
+    const int gc1 = col0 + n0 + 16 + col;
+    const uint8_t kv0 = sKValid[n0 + col];
+    const uint8_t kv1 = sKValid[n0 + 16 + col];
+
+    for (int g = 0; g < num_groups; ++g) {
+      v8f c0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      v8f c1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      const int q_base = g * 16;
+#pragma unroll
+      for (int d = 0; d < D; d += 16) {
+        const int kk = d + kb8;
+        int2_t af  = *reinterpret_cast<const int2_t *>(sQ + (q_base + col) * STR + kk);
+        int2_t kf0 = *reinterpret_cast<const int2_t *>(sK + (n0 + col) * STR + kk);
+        int2_t kf1 = *reinterpret_cast<const int2_t *>(sK + (n0 + 16 + col) * STR + kk);
+        c0 = wmma_fp8(af, kf0, c0);
+        c1 = wmma_fp8(af, kf1, c1);
+      }
+      const int qi0 = g * 4 + m_pair;
+      const int qi1 = qi0 + 1;
+      const float s0_n0 = (fmaxf(c0[0], 0.f) + fmaxf(c0[1], 0.f) + fmaxf(c0[2], 0.f) + fmaxf(c0[3], 0.f)) * inv_divisor;
+      const float s1_n0 = (fmaxf(c0[4], 0.f) + fmaxf(c0[5], 0.f) + fmaxf(c0[6], 0.f) + fmaxf(c0[7], 0.f)) * inv_divisor;
+      const float s0_n1 = (fmaxf(c1[0], 0.f) + fmaxf(c1[1], 0.f) + fmaxf(c1[2], 0.f) + fmaxf(c1[3], 0.f)) * inv_divisor;
+      const float s1_n1 = (fmaxf(c1[4], 0.f) + fmaxf(c1[5], 0.f) + fmaxf(c1[6], 0.f) + fmaxf(c1[7], 0.f)) * inv_divisor;
+
+      if (qi0 < active_rows && (write_all || sReq[qi0] == cur_req)) {
+        const int vis = sVis[qi0];
+        float *lp = logits + (int64_t)(row0 + qi0) * stride_logits_row;
+        if (gc0 < columns) lp[gc0] = (kv0 && gc0 < vis) ? s0_n0 : -INFINITY;
+        if (gc1 < columns) lp[gc1] = (kv1 && gc1 < vis) ? s0_n1 : -INFINITY;
+      }
+      if (qi1 < active_rows && (write_all || sReq[qi1] == cur_req)) {
+        const int vis = sVis[qi1];
+        float *lp = logits + (int64_t)(row0 + qi1) * stride_logits_row;
+        if (gc0 < columns) lp[gc0] = (kv0 && gc0 < vis) ? s1_n0 : -INFINITY;
+        if (gc1 < columns) lp[gc1] = (kv1 && gc1 < vis) ? s1_n1 : -INFINITY;
+      }
+    }
+  };
+
+  if (single_req) {
+    run_for_req(req_min, true);
+  } else {
+    for (int qi = wave; qi < active_rows; qi += 4) {
+      if (sReq[qi] < 0) {
+        float *lp = logits + (int64_t)(row0 + qi) * stride_logits_row;
+        for (int c_off = lane; c_off < BN; c_off += 32) {
+          if (col0 + c_off < columns) lp[col0 + c_off] = -INFINITY;
+        }
+      }
+    }
+    int cur_req = req_min;
+    while (cur_req <= req_max && cur_req >= 0) {
+      bool any_vis = false;
+      int next_req = req_max + 1;
+      for (int i = 0; i < active_rows; ++i) {
+        int r = sReq[i];
+        if (r == cur_req && sVis[i] > col0) any_vis = true;
+        if (r > cur_req && r < next_req) next_req = r;
+      }
+      if (any_vis) {
+        run_for_req(cur_req, false);
+        __syncthreads();
+      } else {
+        for (int qi = wave; qi < active_rows; qi += 4) {
+          if (sReq[qi] == cur_req) {
+            float *lp = logits + (int64_t)(row0 + qi) * stride_logits_row;
+            for (int c_off = lane; c_off < BN; c_off += 32) {
+              if (col0 + c_off < columns) lp[col0 + c_off] = -INFINITY;
+            }
+          }
+        }
+      }
+      cur_req = next_req;
+    }
+  }
+}
+
+// Large-M / Prefill: BM=32 queries (128 rows), BN=64 cols/tile, loops over TILES_PER_CTA column
+// tiles keeping sQ resident in LDS (4x-8x fewer Q reloads, spreads DRAM banks via col-major grid).
+template <int TILES_PER_CTA, bool QPOS_I64>
+__global__ __launch_bounds__(128) void qsa_mqa_fp8_large_m_kernel(
+    const uint8_t *__restrict__ q_ptr,
+    const uint8_t *__restrict__ k_cache,
+    const int32_t *__restrict__ page_table,
+    const int32_t *__restrict__ token_to_req,
+    const void    *__restrict__ query_positions,
+    const int32_t *__restrict__ seq_lengths,
+    int32_t       *__restrict__ visible_blocks,
+    float         *__restrict__ logits,
+    int64_t stride_q_row, int64_t stride_q_head,
+    int64_t stride_k_block, int64_t stride_k_tok,
+    int64_t stride_tbl_req, int64_t stride_logits_row,
+    int num_rows, int columns, int num_pages, int num_reqs,
+    int page_size, int table_width, int compress_ratio, float inv_divisor) {
+  constexpr int BM = 32;
+  constexpr int BN = 64;
+  constexpr int D = 128;
+  constexpr int STR = D + 8;
+
+  __shared__ uint8_t sQ[BM * 4 * STR]; // 17,408 B
+  __shared__ uint8_t sK[BN * STR];     //  8,704 B
+  __shared__ int32_t sReq[BM];
+  __shared__ int32_t sVis[BM];
+  __shared__ int64_t sKOff[BN];
+  __shared__ uint8_t sKValid[BN];
+  __shared__ int32_t sMaxVis;
+  __shared__ int32_t sReqMin;
+  __shared__ int32_t sReqMax;
+
+  const int col_chunk = blockIdx.x;
+  const int row0 = blockIdx.y * BM;
+  const int col_base = col_chunk * (BN * TILES_PER_CTA);
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int w_m = wave >> 1;
+  const int w_n = wave & 1;
+  const int col = lane & 15;
+  const int kb8 = (lane >> 4) * 8;
+  const int m_pair = (lane >> 4) * 2;
+
+  const int active_rows = min(BM, num_rows - row0);
+  if (active_rows <= 0) return;
+
+  if (tid < BM) {
+    int req = -1;
+    int vis = 0;
+    if (tid < active_rows) {
+      req = token_to_req[row0 + tid];
+      if (req >= 0 && req < num_reqs) {
+        int64_t qpos = QPOS_I64
+            ? reinterpret_cast<const int64_t *>(query_positions)[row0 + tid]
+            : (int64_t)reinterpret_cast<const int32_t *>(query_positions)[row0 + tid];
+        int slen = seq_lengths[req];
+        int v1 = (qpos >= 0) ? (int)((qpos + 1) / compress_ratio) : 0;
+        int v2 = (slen > 0) ? (slen / compress_ratio) : 0;
+        vis = v1 < v2 ? v1 : v2;
+        if (vis < 0) vis = 0;
+      } else {
+        req = -1;
+      }
+      if (col_chunk == 0) {
+        visible_blocks[row0 + tid] = vis;
+      }
+    }
+    sReq[tid] = req;
+    sVis[tid] = vis;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int mv = 0, rmin = num_reqs, rmax = -1;
+    for (int i = 0; i < active_rows; ++i) {
+      if (sVis[i] > mv) mv = sVis[i];
+      int r = sReq[i];
+      if (r >= 0) {
+        if (r < rmin) rmin = r;
+        if (r > rmax) rmax = r;
+      }
+    }
+    sMaxVis = mv;
+    sReqMin = rmin;
+    sReqMax = rmax;
+  }
+  __syncthreads();
+
+  const int max_vis = sMaxVis;
+  if (col_base >= max_vis) return;
+
+  const int r_grp = tid >> 3;
+  const int d_off = (tid & 7) * 16;
+
+#pragma unroll
+  for (int it = 0; it < 8; ++it) {
+    const int qr = it * 16 + r_grp;
+    const int qi = qr >> 2;
+    const int qh = qr & 3;
+    uint2 *dst = reinterpret_cast<uint2 *>(sQ + qr * STR + d_off);
+    if (qi < active_rows) {
+      const uint4_t v = *reinterpret_cast<const uint4_t *>(
+          q_ptr + (int64_t)(row0 + qi) * stride_q_row + (int64_t)qh * stride_q_head + d_off);
+      dst[0] = make_uint2(v[0], v[1]);
+      dst[1] = make_uint2(v[2], v[3]);
+    } else {
+      dst[0] = make_uint2(0u, 0u);
+      dst[1] = make_uint2(0u, 0u);
+    }
+  }
+
+  const int req_min = sReqMin;
+  const int req_max = sReqMax;
+  const bool single_req = (req_min == req_max && req_min >= 0);
+
+  auto run_tile_for_req = [&](int col0, int cur_req, bool write_all) {
+    if (tid < BN) {
+      const int c = col0 + tid;
+      int valid = 0;
+      int64_t koff = 0;
+      if (c < columns) {
+        const int lpage = c / page_size;
+        const int poff  = c - lpage * page_size;
+        if (lpage < table_width) {
+          const int32_t ppage = page_table[(int64_t)cur_req * stride_tbl_req + lpage];
+          if (ppage >= 0 && ppage < num_pages) {
+            valid = 1;
+            koff = (int64_t)ppage * stride_k_block + (int64_t)poff * stride_k_tok;
+          }
+        }
+      }
+      sKValid[tid] = (uint8_t)valid;
+      sKOff[tid] = koff;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int kr = it * 16 + r_grp;
+      uint2 *dst = reinterpret_cast<uint2 *>(sK + kr * STR + d_off);
+      if (sKValid[kr]) {
+        const uint4_t kv = *reinterpret_cast<const uint4_t *>(k_cache + sKOff[kr] + d_off);
+        dst[0] = make_uint2(kv[0], kv[1]);
+        dst[1] = make_uint2(kv[2], kv[3]);
+      } else {
+        dst[0] = make_uint2(0u, 0u);
+        dst[1] = make_uint2(0u, 0u);
+      }
+    }
+    __syncthreads();
+
+    v8f acc[4][2];
+#pragma unroll
+    for (int gm = 0; gm < 4; ++gm) {
+      acc[gm][0] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      acc[gm][1] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    }
+
+    const int q_wave_base = w_m * 64;
+    const int n0 = w_n * 32;
+
+#pragma unroll 4
+    for (int d = 0; d < D; d += 16) {
+      const int kk = d + kb8;
+      int2_t kf0 = *reinterpret_cast<const int2_t *>(sK + (n0 + col) * STR + kk);
+      int2_t kf1 = *reinterpret_cast<const int2_t *>(sK + (n0 + 16 + col) * STR + kk);
+#pragma unroll
+      for (int gm = 0; gm < 4; ++gm) {
+        int2_t af = *reinterpret_cast<const int2_t *>(sQ + (q_wave_base + gm * 16 + col) * STR + kk);
+        acc[gm][0] = wmma_fp8(af, kf0, acc[gm][0]);
+        acc[gm][1] = wmma_fp8(af, kf1, acc[gm][1]);
+      }
+    }
+
+    const int gc0 = col0 + n0 + col;
+    const int gc1 = col0 + n0 + 16 + col;
+    const uint8_t kv0 = sKValid[n0 + col];
+    const uint8_t kv1 = sKValid[n0 + 16 + col];
+
+#pragma unroll
+    for (int gm = 0; gm < 4; ++gm) {
+      const int qi0 = w_m * 16 + gm * 4 + m_pair;
+      const int qi1 = qi0 + 1;
+      const v8f &c0 = acc[gm][0];
+      const v8f &c1 = acc[gm][1];
+      const float s0_n0 = (fmaxf(c0[0], 0.f) + fmaxf(c0[1], 0.f) + fmaxf(c0[2], 0.f) + fmaxf(c0[3], 0.f)) * inv_divisor;
+      const float s1_n0 = (fmaxf(c0[4], 0.f) + fmaxf(c0[5], 0.f) + fmaxf(c0[6], 0.f) + fmaxf(c0[7], 0.f)) * inv_divisor;
+      const float s0_n1 = (fmaxf(c1[0], 0.f) + fmaxf(c1[1], 0.f) + fmaxf(c1[2], 0.f) + fmaxf(c1[3], 0.f)) * inv_divisor;
+      const float s1_n1 = (fmaxf(c1[4], 0.f) + fmaxf(c1[5], 0.f) + fmaxf(c1[6], 0.f) + fmaxf(c1[7], 0.f)) * inv_divisor;
+
+      if (qi0 < active_rows && (write_all || sReq[qi0] == cur_req)) {
+        const int vis = sVis[qi0];
+        float *lp = logits + (int64_t)(row0 + qi0) * stride_logits_row;
+        if (gc0 < columns) lp[gc0] = (kv0 && gc0 < vis) ? s0_n0 : -INFINITY;
+        if (gc1 < columns) lp[gc1] = (kv1 && gc1 < vis) ? s0_n1 : -INFINITY;
+      }
+      if (qi1 < active_rows && (write_all || sReq[qi1] == cur_req)) {
+        const int vis = sVis[qi1];
+        float *lp = logits + (int64_t)(row0 + qi1) * stride_logits_row;
+        if (gc0 < columns) lp[gc0] = (kv0 && gc0 < vis) ? s1_n0 : -INFINITY;
+        if (gc1 < columns) lp[gc1] = (kv1 && gc1 < vis) ? s1_n1 : -INFINITY;
+      }
+    }
+  };
+
+  for (int t = 0; t < TILES_PER_CTA; ++t) {
+    const int col0 = col_base + t * BN;
+    if (col0 >= max_vis || col0 >= columns) break;
+    if (single_req) {
+      run_tile_for_req(col0, req_min, true);
+      if (t + 1 < TILES_PER_CTA) __syncthreads();
+    } else {
+      for (int qi = wave; qi < active_rows; qi += 4) {
+        if (sReq[qi] < 0) {
+          float *lp = logits + (int64_t)(row0 + qi) * stride_logits_row;
+          for (int c_off = lane; c_off < BN; c_off += 32) {
+            if (col0 + c_off < columns) lp[col0 + c_off] = -INFINITY;
+          }
+        }
+      }
+      int cur_req = req_min;
+      while (cur_req <= req_max && cur_req >= 0) {
+        bool any_vis = false;
+        int next_req = req_max + 1;
+        for (int i = 0; i < active_rows; ++i) {
+          int r = sReq[i];
+          if (r == cur_req && sVis[i] > col0) any_vis = true;
+          if (r > cur_req && r < next_req) next_req = r;
+        }
+        if (any_vis) {
+          run_tile_for_req(col0, cur_req, false);
+          __syncthreads();
+        } else {
+          for (int qi = wave; qi < active_rows; qi += 4) {
+            if (sReq[qi] == cur_req) {
+              float *lp = logits + (int64_t)(row0 + qi) * stride_logits_row;
+              for (int c_off = lane; c_off < BN; c_off += 32) {
+                if (col0 + c_off < columns) lp[col0 + c_off] = -INFINITY;
+              }
+            }
+          }
+        }
+        cur_req = next_req;
+      }
+    }
+  }
+}
+
+static void launch_qsa_mqa_logits_fp8(
+    uintptr_t q_ptr, uintptr_t k_ptr, uintptr_t tbl_ptr,
+    uintptr_t t2r_ptr, uintptr_t qpos_ptr, uintptr_t slen_ptr,
+    uintptr_t vis_ptr, uintptr_t logits_ptr,
+    int64_t stride_q_row, int64_t stride_q_head,
+    int64_t stride_k_block, int64_t stride_k_tok,
+    int64_t stride_tbl_req, int64_t stride_logits_row,
+    int num_rows, int columns, int num_pages, int num_reqs,
+    int page_size, int table_width, int compress_ratio, float score_divisor,
+    bool qpos_is_i64, uintptr_t stream_ptr) {
+  if (num_rows <= 0 || columns <= 0) return;
+  hipStream_t stream = reinterpret_cast<hipStream_t>(stream_ptr);
+  const auto *q    = reinterpret_cast<const uint8_t *>(q_ptr);
+  const auto *k    = reinterpret_cast<const uint8_t *>(k_ptr);
+  const auto *tbl  = reinterpret_cast<const int32_t *>(tbl_ptr);
+  const auto *t2r  = reinterpret_cast<const int32_t *>(t2r_ptr);
+  const void *qpos = reinterpret_cast<const void *>(qpos_ptr);
+  const auto *slen = reinterpret_cast<const int32_t *>(slen_ptr);
+  auto *vis    = reinterpret_cast<int32_t *>(vis_ptr);
+  auto *logits = reinterpret_cast<float *>(logits_ptr);
+  const float inv_div = 1.0f / score_divisor;
+
+  if (num_rows <= 16) {
+    dim3 grid((num_rows + 15) / 16, (columns + 127) / 128);
+    if (qpos_is_i64) {
+      hipLaunchKernelGGL((qsa_mqa_fp8_small_m_kernel<true>), grid, dim3(128), 0, stream,
+          q, k, tbl, t2r, qpos, slen, vis, logits,
+          stride_q_row, stride_q_head, stride_k_block, stride_k_tok,
+          stride_tbl_req, stride_logits_row,
+          num_rows, columns, num_pages, num_reqs, page_size, table_width, compress_ratio, inv_div);
+    } else {
+      hipLaunchKernelGGL((qsa_mqa_fp8_small_m_kernel<false>), grid, dim3(128), 0, stream,
+          q, k, tbl, t2r, qpos, slen, vis, logits,
+          stride_q_row, stride_q_head, stride_k_block, stride_k_tok,
+          stride_tbl_req, stride_logits_row,
+          num_rows, columns, num_pages, num_reqs, page_size, table_width, compress_ratio, inv_div);
+    }
+  } else if (columns <= 32768) {
+    dim3 grid((columns + 255) / 256, (num_rows + 31) / 32);
+    if (qpos_is_i64) {
+      hipLaunchKernelGGL((qsa_mqa_fp8_large_m_kernel<4, true>), grid, dim3(128), 0, stream,
+          q, k, tbl, t2r, qpos, slen, vis, logits,
+          stride_q_row, stride_q_head, stride_k_block, stride_k_tok,
+          stride_tbl_req, stride_logits_row,
+          num_rows, columns, num_pages, num_reqs, page_size, table_width, compress_ratio, inv_div);
+    } else {
+      hipLaunchKernelGGL((qsa_mqa_fp8_large_m_kernel<4, false>), grid, dim3(128), 0, stream,
+          q, k, tbl, t2r, qpos, slen, vis, logits,
+          stride_q_row, stride_q_head, stride_k_block, stride_k_tok,
+          stride_tbl_req, stride_logits_row,
+          num_rows, columns, num_pages, num_reqs, page_size, table_width, compress_ratio, inv_div);
+    }
+  } else {
+    dim3 grid((columns + 511) / 512, (num_rows + 31) / 32);
+    if (qpos_is_i64) {
+      hipLaunchKernelGGL((qsa_mqa_fp8_large_m_kernel<8, true>), grid, dim3(128), 0, stream,
+          q, k, tbl, t2r, qpos, slen, vis, logits,
+          stride_q_row, stride_q_head, stride_k_block, stride_k_tok,
+          stride_tbl_req, stride_logits_row,
+          num_rows, columns, num_pages, num_reqs, page_size, table_width, compress_ratio, inv_div);
+    } else {
+      hipLaunchKernelGGL((qsa_mqa_fp8_large_m_kernel<8, false>), grid, dim3(128), 0, stream,
+          q, k, tbl, t2r, qpos, slen, vis, logits,
+          stride_q_row, stride_q_head, stride_k_block, stride_k_tok,
+          stride_tbl_req, stride_logits_row,
+          num_rows, columns, num_pages, num_reqs, page_size, table_width, compress_ratio, inv_div);
+    }
+  }
+}
+
 PYBIND11_MODULE(radiance_qsa, m) {
-  m.doc() = "Radiance gfx1201 native exact BF16-WMMA QSA sparse paged attention kernel v3";
+  m.doc() = "Radiance gfx1201 native exact BF16-WMMA QSA sparse attention + FP8-WMMA QSA indexer";
   m.def("launch_qsa_sparse_fp8", &launch_qsa_sparse_fp8,
         "Native gfx1201 exact BF16-WMMA QSA sparse paged attention over FP8 KV cache");
+  m.def("launch_qsa_mqa_logits_fp8", &launch_qsa_mqa_logits_fp8,
+        "Native gfx1201 FP8-WMMA QSA indexer MQA paged logits scorer");
 }

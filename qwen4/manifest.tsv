@@ -57,5 +57,5 @@ mod	vllm/v1/worker/gpu/async_utils.py	2	28c5b681cfdfab0194db8e4757b8f36471704888
 mod	vllm/v1/worker/gpu/model_runner.py	11	700a7a5b129d751534baa37aa32fdf2e1ff5fccc2100fa758ab1619e9a67f887
 mod	vllm/v1/worker/gpu/spec_decode/dflash/utils.py	7	31b517040b136191498b5e73efd6c87f7382652d117abb92730cb55fbdc1cda8
 mod	vllm/v1/worker/gpu_worker.py	4	00af494c4db3d3e1872529448caf104148e4a270f592f68657524359785097c1
-new	radiance_qsa_dispatch.py	6	9518ec03945ef52884ed7c23926377747129278774f3710cd36cd5b1a0710070
-mod	vllm/models/qwen4_exp/amd/ops/qsa.py	3	7100d37b3e0df1206e68a493ca914f4490b9e9177e567ebb501917a85a7efa55
+new	radiance_qsa_dispatch.py	8	aab378075ad22860ac237b397a02e089eb5815ac24964d77a27e34da4fc1650e
+mod	vllm/models/qwen4_exp/amd/ops/qsa.py	5	71891b4ee3c83d00d9858427858d9656d344c762f0b669967795aaaf80b40f1b

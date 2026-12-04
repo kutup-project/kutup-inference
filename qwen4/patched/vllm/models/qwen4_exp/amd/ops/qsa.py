@@ -1136,7 +1136,26 @@ def qsa_select_paged_tokens(
     for row_start in range(0, rows, rows_per_chunk):
         row_end = min(row_start + rows_per_chunk, rows)
         row_slice = slice(row_start, row_end)
-        if use_aiter:
+        # --- radiance: native gfx1201 FP8-WMMA QSA indexer scorer ---
+        _rad_res = None
+        try:
+            import radiance_qsa_dispatch as _rqsa
+
+            _rad_res = _rqsa.maybe_qsa_mqa_logits_fp8(
+                q[row_slice],
+                k_cache,
+                page_table,
+                token_to_req[row_slice],
+                query_positions[row_slice],
+                sequence_lengths,
+                compress_ratio,
+                columns,
+            )
+        except Exception:
+            _rad_res = None
+        if _rad_res is not None:
+            logits, visible_blocks = _rad_res
+        elif use_aiter:
             from aiter.ops.qsa import qsa_paged_mqa_logits
 
             # Same scores and visible counts; MFMA kernels that read a request's
