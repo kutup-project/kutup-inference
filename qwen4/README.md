@@ -41,7 +41,7 @@ PREPARE_ONLY=1 DETACH=0 ./serve.sh      # Build kernels + apply & verify overlay
 
 ## Verified Results (2× Radeon AI PRO R9700, PCIe Gen5 x8, TP=2, 2026-12-04)
 
-Target: `alperen-albayrak/Qwen4-35B-A3B-Quark-MXFP4` + Draft: `RadixArk/Qwen4-35B-A3B-Dflash2` (`K=7`).
+Target: `kutup-project/Qwen4-35B-A3B-Quark-MXFP4` + Draft: `RadixArk/Qwen4-35B-A3B-Dflash2` (`K=7`).
 Validation: `vnext/tests/functest.py` **`ALL PASS`** (tools, vision, JSON schema, reasoning, thinking-off) and `vnext/tests/cachecorrect.py` **`3/3 PASS`** at 11.8K tokens.
 
 | Setup | Spec Decode | KV Pool | Step Time | T=0 Mean tok/s (AL) | T=1 Mean tok/s (AL) |
