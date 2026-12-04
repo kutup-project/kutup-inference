@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Runs inside vllm/vllm-openai-rocm:qwen4 (started by qwen4/serve.sh):
+#   1. Build Radiance gfx1201 HIP modules (radiance_mxfp4_fp8.so + r4d.so) once per image
+#   2. Install gfx1201-compiled vLLM C++/HIP extensions (_C*.so)
+#   3. Apply and verify the Radiance qwen4 overlay (including Qwen4 DFlash2 & QSA fixes)
+#   4. Exec `vllm serve`
+set -euo pipefail
+SP=$(python3 -c "import sysconfig;print(sysconfig.get_paths()['purelib'])")
+echo "[radiance-qwen4] site-packages: $SP"
+export ROCM_PATH="${ROCM_PATH:-${SDK_DEV:-/opt/rocm}}"
+
+if [ ! -f /build/radiance_mxfp4_fp8.so ]; then
+  echo "[radiance-qwen4] building radiance_mxfp4_fp8.so (gfx1201)"
+  ( cd /build && hipcc -O3 -w -std=c++17 -fPIC -shared --offload-arch=gfx1201 $(python3 -m pybind11 --includes) \
+      /patches/radiance_mxfp4_fp8.hip -o /build/radiance_mxfp4_fp8.so.tmp && mv radiance_mxfp4_fp8.so.tmp radiance_mxfp4_fp8.so )
+fi
+if [ ! -f /build/r4d.so ]; then
+  echo "[radiance-qwen4] building r4d.so from /r4d-src (gfx1201)"
+  rm -rf /build/r4d-src && cp -r /r4d-src /build/r4d-src
+  ( cd /build/r4d-src && rm -f ./*.o r4d.so && GFX_ARCH=gfx1201 OUT=/build/r4d.so.tmp ./build.sh && mv /build/r4d.so.tmp /build/r4d.so )
+fi
+cp /build/radiance_mxfp4_fp8.so /build/r4d.so "$SP"/
+
+# Install gfx1201-enabled vLLM C++/HIP extensions (qwen4 image omits gfx1201 fatbin)
+for so in _C.abi3.so _C_stable_libtorch.abi3.so _moe_C_stable_libtorch.abi3.so _rocm_C.abi3.so; do
+  if [ -f "/gfx1201-so/$so" ]; then
+    cp "/gfx1201-so/$so" "$SP/vllm/$so"
+  fi
+done
+
+cd /
+python3 /overlay/apply_overlay.py | grep -v '^  \(BASE\|NEW\) ' || true
+python3 /overlay/verify_overlay.py
+if [ "${PREPARE_ONLY:-0}" = 1 ]; then echo "[radiance-qwen4] prepared, no serve"; exit 0; fi
+
+ARGS=()
+[ -n "${SPEC:-}" ] && ARGS+=(--speculative-config "$SPEC")
+[ "${TOOLS:-1}" = 1 ] && ARGS+=(--enable-auto-tool-choice --tool-call-parser qwen4)
+# shellcheck disable=SC2086
+exec vllm serve "/models/$MODEL" --served-model-name $SERVED_NAMES \
+  --host "$HOST" --port "$PORT" \
+  --trust-remote-code \
+  --tensor-parallel-size "$TP" \
+  --gpu-memory-utilization "$GPU_UTIL" \
+  --max-model-len "$MAXLEN" \
+  --max-num-seqs "$MAXSEQS" \
+  --max-num-batched-tokens "$CHUNK" \
+  --kv-cache-dtype fp8 \
+  --attention-config.indexer_kv_dtype fp8 \
+  --enable-prefix-caching \
+  --enable-prompt-tokens-details \
+  --reasoning-parser qwen4 \
+  "${ARGS[@]}" ${EXTRA:-}

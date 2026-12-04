@@ -1,0 +1,1251 @@
+diff --git a/patched/vllm/__pycache__/_aiter_ops.cpython-314.pyc b/patched/vllm/__pycache__/_aiter_ops.cpython-314.pyc
+new file mode 100644
+index 0000000..d080490
+Binary files /dev/null and b/patched/vllm/__pycache__/_aiter_ops.cpython-314.pyc differ
+diff --git a/base/vllm/_aiter_ops.py b/patched/vllm/_aiter_ops.py
+index 7a9ecdb..2e2556d 100644
+--- a/base/vllm/_aiter_ops.py
++++ b/patched/vllm/_aiter_ops.py
+@@ -219,9 +219,9 @@ def is_aiter_found_and_supported() -> bool:
+     VLLM_ROCM_USE_AITER=0, while preventing unwanted JIT warnings for auto-discovery.
+     """
+     if current_platform.is_rocm() and IS_AITER_FOUND:
+-        from vllm.platforms.rocm import get_cdna_version
++        from vllm.platforms.rocm import get_cdna_version, on_gfx12x
+ 
+-        return get_cdna_version() > 2
++        return get_cdna_version() > 2 or on_gfx12x()
+     return False
+ 
+ 
+diff --git a/patched/vllm/compilation/passes/fusion/__pycache__/rocm_aiter_fusion.cpython-314.pyc b/patched/vllm/compilation/passes/fusion/__pycache__/rocm_aiter_fusion.cpython-314.pyc
+new file mode 100644
+index 0000000..25c815d
+Binary files /dev/null and b/patched/vllm/compilation/passes/fusion/__pycache__/rocm_aiter_fusion.cpython-314.pyc differ
+diff --git a/base/vllm/compilation/passes/fusion/rocm_aiter_fusion.py b/patched/vllm/compilation/passes/fusion/rocm_aiter_fusion.py
+index f3167af..746c16c 100644
+--- a/base/vllm/compilation/passes/fusion/rocm_aiter_fusion.py
++++ b/patched/vllm/compilation/passes/fusion/rocm_aiter_fusion.py
+@@ -181,6 +181,17 @@ class AiterFusedAddRMSNormDynamicQuantPattern(AiterRMSNormQuantPattern):
+         )
+ 
+ 
++# --- RADIANCE: native rms+quant replacement op ---
++import os as _rq_os
++if _rq_os.environ.get("RADIANCE_RMS_QUANT_FUSION", "0") == "1":
++    import radiance_rmsquant as _rq
++    AiterRMSNormDynamicQuantPattern.FUSED_OP = staticmethod(_rq.fused_rmsnorm_quant)
++    AiterFusedAddRMSNormDynamicQuantPattern.FUSED_OP = staticmethod(_rq.fused_add_rmsnorm_quant)
++    import sys as _rq_sys
++    _rq_sys.stderr.write("[radiance.rmsquant] rms+quant fusion -> radiance op "
++                         "(aiter replacement bypassed)\n")
++
++
+ class AiterRMSFp8GroupQuantPattern(AiterRMSNormQuantPattern):
+     """This pattern fuses aiter rms_norm & group fp8 quant custom
+     ops into an aiter rms_norm_group_fp8_quant op.
+diff --git a/patched/vllm/config/__pycache__/model.cpython-314.pyc b/patched/vllm/config/__pycache__/model.cpython-314.pyc
+new file mode 100644
+index 0000000..992f030
+Binary files /dev/null and b/patched/vllm/config/__pycache__/model.cpython-314.pyc differ
+diff --git a/base/vllm/config/model.py b/patched/vllm/config/model.py
+index 2894995..a4b708c 100644
+--- a/base/vllm/config/model.py
++++ b/patched/vllm/config/model.py
+@@ -732,6 +732,17 @@ class ModelConfig:
+         if dict_overrides:
+             self._apply_dict_overrides(hf_config, dict_overrides)
+         self.hf_text_config = get_hf_text_config(self.hf_config)
++        # --- radiance (patch_tp3_pad.py): TP=3 via dummy-head padding, RADIANCE_TP_PAD ---
++        # hf_text_config is the nested config object itself, so widening it here is seen by
++        # every later reader. Inert unless RADIANCE_TP_PAD is set.
++        try:
++            import radiance_tp3pad as _radiance_tp3pad
++        except ImportError:
++            import os as _os
++            if _os.environ.get("RADIANCE_TP_PAD", "").strip() not in ("", "0"):
++                raise
++        else:
++            _radiance_tp3pad.maybe_pad_config(self.hf_config, self.hf_text_config)
+         self.model_arch_config = self.get_model_arch_config()
+         self.attention_chunk_size = getattr(
+             self.hf_text_config, "attention_chunk_size", None
+diff --git a/base/vllm/model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py b/patched/vllm/model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py
+index a41ca27..ae74112 100644
+--- a/base/vllm/model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py
++++ b/patched/vllm/model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py
+@@ -113,7 +113,7 @@ class Fp8BlockScaledMMLinearKernel(
+ 
+         # View input as 2D matrix for fp8 methods
+         input_2d = x.view(-1, x.shape[-1])
+-        output_shape = [*x.shape[:-1], weight.shape[0]]
++        output_shape = [*x.shape[:-1], getattr(layer, "_radiance_N", weight.shape[0])]  # radiance preshuffle: true N
+ 
+         if self.apply_input_quant:
+             q_input, input_scale = self.quant_fp8(
+diff --git a/patched/vllm/model_executor/kernels/linear/scaled_mm/__pycache__/BlockScaledMMLinearKernel.cpython-314.pyc b/patched/vllm/model_executor/kernels/linear/scaled_mm/__pycache__/BlockScaledMMLinearKernel.cpython-314.pyc
+new file mode 100644
+index 0000000..3990e66
+Binary files /dev/null and b/patched/vllm/model_executor/kernels/linear/scaled_mm/__pycache__/BlockScaledMMLinearKernel.cpython-314.pyc differ
+diff --git a/patched/vllm/model_executor/kernels/linear/scaled_mm/__pycache__/triton.cpython-314.pyc b/patched/vllm/model_executor/kernels/linear/scaled_mm/__pycache__/triton.cpython-314.pyc
+new file mode 100644
+index 0000000..b80224c
+Binary files /dev/null and b/patched/vllm/model_executor/kernels/linear/scaled_mm/__pycache__/triton.cpython-314.pyc differ
+diff --git a/base/vllm/model_executor/kernels/linear/scaled_mm/triton.py b/patched/vllm/model_executor/kernels/linear/scaled_mm/triton.py
+index 4fa4c25..c429b24 100644
+--- a/base/vllm/model_executor/kernels/linear/scaled_mm/triton.py
++++ b/patched/vllm/model_executor/kernels/linear/scaled_mm/triton.py
+@@ -189,14 +189,9 @@ class TritonFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+         As: torch.Tensor,
+         Bs: torch.Tensor,
+     ) -> torch.Tensor:
+-        return torch.ops.vllm.w8a8_triton_block_scaled_mm_func(
+-            A,
+-            B,
+-            As,
+-            Bs,
+-            list(self.weight_group_shape),
+-            self.config.out_dtype,
+-        )
++        # --- gfx1201 custom kernel dispatcher (radiance; patch_radiance_dispatch.py) ---
++        from radiance_kernels import block_scaled_mm as _radiance_block_scaled_mm
++        return _radiance_block_scaled_mm(self, A, B, As, Bs)
+ 
+ 
+ def _int8_scaled_mm_func(
+diff --git a/patched/vllm/model_executor/layers/__pycache__/utils.cpython-314.pyc b/patched/vllm/model_executor/layers/__pycache__/utils.cpython-314.pyc
+new file mode 100644
+index 0000000..a5445bd
+Binary files /dev/null and b/patched/vllm/model_executor/layers/__pycache__/utils.cpython-314.pyc differ
+diff --git a/patched/vllm/model_executor/layers/__pycache__/vocab_parallel_embedding.cpython-314.pyc b/patched/vllm/model_executor/layers/__pycache__/vocab_parallel_embedding.cpython-314.pyc
+new file mode 100644
+index 0000000..e10e1c3
+Binary files /dev/null and b/patched/vllm/model_executor/layers/__pycache__/vocab_parallel_embedding.cpython-314.pyc differ
+diff --git a/patched/vllm/model_executor/layers/fused_moe/experts/__pycache__/ocp_mx_emulation_moe.cpython-314.pyc b/patched/vllm/model_executor/layers/fused_moe/experts/__pycache__/ocp_mx_emulation_moe.cpython-314.pyc
+new file mode 100644
+index 0000000..6c86aef
+Binary files /dev/null and b/patched/vllm/model_executor/layers/fused_moe/experts/__pycache__/ocp_mx_emulation_moe.cpython-314.pyc differ
+diff --git a/base/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py b/patched/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py
+index a697ef8..46c271e 100644
+--- a/base/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py
++++ b/patched/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py
+@@ -123,6 +123,9 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
+         self.quantization_emulation = True
+ 
+         self._quant_dtype = activation_quant_dtype(self.ocp_mx_scheme)
++        # --- radiance: skip fake BF16->MXFP4->BF16 activation QDQ on gfx1201 ---
++        if __import__("os").environ.get("RADIANCE_SKIP_ACT_QDQ", "1") == "1":
++            self._quant_dtype = None
+ 
+     @staticmethod
+     def is_supported_config(
+diff --git a/patched/vllm/model_executor/layers/mamba/ops/__pycache__/causal_conv1d.cpython-314.pyc b/patched/vllm/model_executor/layers/mamba/ops/__pycache__/causal_conv1d.cpython-314.pyc
+new file mode 100644
+index 0000000..5db874c
+Binary files /dev/null and b/patched/vllm/model_executor/layers/mamba/ops/__pycache__/causal_conv1d.cpython-314.pyc differ
+diff --git a/base/vllm/model_executor/layers/mamba/ops/causal_conv1d.py b/patched/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
+index bec2b97..173792f 100644
+--- a/base/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
++++ b/patched/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
+@@ -12,6 +12,12 @@ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
+ 
++# RADIANCE: prefill conv1d channel-block width. 256 (the stock value) gives each lane a
++# 4-byte access and lands at 37% of DRAM bandwidth; 1024 gives a 16-byte access and 82%,
++# and it also defuses the 2**14-byte row pitch the qkvz split() view hands this kernel.
++# Bit-identical either way -- the 4-tap accumulation is per channel.
++_RADIANCE_CONV1D_BLOCKN = 1024
++
+ 
+ @triton.jit(do_not_specialize_on_alignment=["num_cache_lines"])
+ def _causal_conv1d_fwd_kernel(  # continuous batching
+@@ -759,7 +765,11 @@ def causal_conv1d_fn(
+         NP2_STATELEN=np2_statelen,
+         # launch_cooperative_grid=True
+         BLOCK_M=BLOCK_M,
+-        BLOCK_N=256,
++        BLOCK_N=(
++            _RADIANCE_CONV1D_BLOCKN
++            if dim >= 2 * _RADIANCE_CONV1D_BLOCKN
++            else 256
++        ),
+         num_stages=2,
+         launch_pdl=current_platform.is_arch_support_pdl(),
+     )
+diff --git a/patched/vllm/model_executor/layers/quantization/compressed_tensors/__pycache__/compressed_tensors.cpython-314.pyc b/patched/vllm/model_executor/layers/quantization/compressed_tensors/__pycache__/compressed_tensors.cpython-314.pyc
+new file mode 100644
+index 0000000..200af50
+Binary files /dev/null and b/patched/vllm/model_executor/layers/quantization/compressed_tensors/__pycache__/compressed_tensors.cpython-314.pyc differ
+diff --git a/base/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py b/patched/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
+index 6b18482..a4cd130 100644
+--- a/base/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
++++ b/patched/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
+@@ -303,6 +303,15 @@ class CompressedTensorsConfig(QuantizationConfig):
+         if isinstance(layer, LinearBase):
+             # collect schemes
+             quant_scheme = self.get_scheme(layer=layer, layer_name=prefix)
++            # --- radiance (patch_nvfp4_mxfp4.py): optional bf16 -> MXFP4 for unmatched linears ---
++            if quant_scheme is None:
++                import os as _radiance_os
++                if _radiance_os.environ.get("RADIANCE_NVFP4_MXFP4", "0") == "1":
++                    import radiance_nvfp4 as _radiance_nvfp4
++
++                    _radiance_cls = _radiance_nvfp4.bf16_scheme_class(prefix)
++                    if _radiance_cls is not None:
++                        quant_scheme = _radiance_cls()
+             input_tfms, output_tfms = get_linear_transform_schemes(
+                 layer, prefix, self.transform_config, self.packed_modules_mapping
+             )
+@@ -941,6 +950,14 @@ class CompressedTensorsConfig(QuantizationConfig):
+                     "For NVFP4 weights, input quantization must also be NVFP4 "
+                     "format, None for NVFP4A16"
+                 )
++            # --- radiance (patch_nvfp4_mxfp4.py): NVFP4 -> MXFP4 at load on gfx12x ---
++            import os as _radiance_os
++            if _radiance_os.environ.get("RADIANCE_NVFP4_MXFP4", "0") == "1":
++                import radiance_nvfp4 as _radiance_nvfp4
++
++                _radiance_cls = _radiance_nvfp4.scheme_class()
++                if _radiance_cls is not None:
++                    return _radiance_cls()
+             return CompressedTensorsW4A4Fp4()
+ 
+         if self._is_mxfp4_w4a8_fp8(weight_quant, input_quant):
+@@ -1047,6 +1064,14 @@ class CompressedTensorsConfig(QuantizationConfig):
+                         CompressedTensorsW8A8Fp8.get_min_capability(), error=False
+                     )
+                 if is_fp8_w8a8_supported:
++                    # --- radiance (patch_nvfp4_mxfp4.py): optional FP8 -> MXFP4 at load ---
++                    import os as _radiance_os
++                    if _radiance_os.environ.get("RADIANCE_NVFP4_MXFP4", "0") == "1":
++                        import radiance_nvfp4 as _radiance_nvfp4
++
++                        _radiance_cls = _radiance_nvfp4.fp8_scheme_class(layer_name)
++                        if _radiance_cls is not None:
++                            return _radiance_cls()
+                     return CompressedTensorsW8A8Fp8(
+                         weight_quant=weight_quant,
+                         is_static_input_scheme=(
+diff --git a/base/vllm/model_executor/layers/utils.py b/patched/vllm/model_executor/layers/utils.py
+index 2056c90..373f041 100644
+--- a/base/vllm/model_executor/layers/utils.py
++++ b/patched/vllm/model_executor/layers/utils.py
+@@ -340,6 +340,10 @@ def wvsplitkrc_dispatch(n: int, k: int, m: int, cu_count: int) -> tuple[int, boo
+     fits = N_p2 * m * k_rnd <= 128 * 1024 * 12 and CuNeeded <= cu_count
+     return chunkk, fits
+ 
++try:
++    import radiance_gemm as _radiance_gemm
++except Exception:
++    _radiance_gemm = None
+ 
+ # On gfx11 a weight row stride that is a multiple of 2048 B makes the multi-row global
+ # loads of a GEMM collide on the L2/MALL channel hash. Offsetting the stride by one
+@@ -488,6 +492,13 @@ def rocm_unquantized_gemm_impl(
+         return linear_batch_invariant(x, weight, bias)
+ 
+     from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4
++    # --- RADIANCE skinny GEMM kernel (patch_skinny_gemm.py) ---
++    if (_radiance_gemm is not None and _radiance_gemm.ENABLED and bias is None
++            and weight.dim() == 2 and x.dtype == torch.bfloat16
++            and weight.dtype == torch.bfloat16):
++        _out = _radiance_gemm.maybe_gemm(x, weight)
++        if _out is not None:
++            return _out
+ 
+     n = x.numel() // x.size(-1)
+     m = weight.shape[0]
+diff --git a/base/vllm/model_executor/layers/vocab_parallel_embedding.py b/patched/vllm/model_executor/layers/vocab_parallel_embedding.py
+index 3cdd289..8b4ce6d 100644
+--- a/base/vllm/model_executor/layers/vocab_parallel_embedding.py
++++ b/patched/vllm/model_executor/layers/vocab_parallel_embedding.py
+@@ -285,6 +285,17 @@ class VocabParallelEmbedding(PluggableLayer):
+             self.tp_size = get_tensor_model_parallel_world_size()
+         self.tp_rank = tp_rank
+         self.num_embeddings = num_embeddings
++        # --- radiance (patch_tp3_pad.py): pad the vocab to a multiple TP=3 divides (64 -> 192
++        # when RADIANCE_TP_PAD is set; unchanged otherwise). The padded tail is zero-filled by
++        # weight_loader below and masked by LogitsProcessor via org_vocab_size, as before.
++        try:
++            import radiance_tp3pad as _radiance_tp3pad
++        except ImportError:
++            import os as _os
++            if _os.environ.get("RADIANCE_TP_PAD", "").strip() not in ("", "0"):
++                raise
++        else:
++            padding_size = _radiance_tp3pad.vocab_pad_multiple(padding_size)
+         self.padding_size = padding_size
+         self.org_vocab_size = org_num_embeddings or num_embeddings
+         self.num_added_embeddings = num_embeddings - self.org_vocab_size
+diff --git a/patched/vllm/model_executor/model_loader/__pycache__/base_loader.cpython-314.pyc b/patched/vllm/model_executor/model_loader/__pycache__/base_loader.cpython-314.pyc
+new file mode 100644
+index 0000000..0401053
+Binary files /dev/null and b/patched/vllm/model_executor/model_loader/__pycache__/base_loader.cpython-314.pyc differ
+diff --git a/patched/vllm/model_executor/model_loader/__pycache__/default_loader.cpython-314.pyc b/patched/vllm/model_executor/model_loader/__pycache__/default_loader.cpython-314.pyc
+new file mode 100644
+index 0000000..597b84c
+Binary files /dev/null and b/patched/vllm/model_executor/model_loader/__pycache__/default_loader.cpython-314.pyc differ
+diff --git a/base/vllm/model_executor/model_loader/base_loader.py b/patched/vllm/model_executor/model_loader/base_loader.py
+index 17ed747..027dfbf 100644
+--- a/base/vllm/model_executor/model_loader/base_loader.py
++++ b/patched/vllm/model_executor/model_loader/base_loader.py
+@@ -184,6 +184,12 @@ class BaseModelLoader(ABC):
+                 log_layer_backends(model, model_config, load_failed=True)
+                 raise
+ 
++            # --- RADIANCE embed-host (patch_embed_host.py) ---
++            if __import__("os").environ.get("RADIANCE_EMBED_HOST", "0") == "1":
++                import radiance_embed_host as _radiance_embed_host
++
++                _radiance_embed_host.maybe_offload(model, vllm_config, model_config)
++
+             gc.collect()
+             torch.accelerator.empty_cache()
+ 
+diff --git a/base/vllm/model_executor/model_loader/default_loader.py b/patched/vllm/model_executor/model_loader/default_loader.py
+index 762b588..ce9678f 100644
+--- a/base/vllm/model_executor/model_loader/default_loader.py
++++ b/patched/vllm/model_executor/model_loader/default_loader.py
+@@ -564,7 +564,18 @@ class DefaultModelLoader(BaseModelLoader):
+         self._init_ep_weight_filter(model, model_config)
+         self._init_mm_encoder_only_weight_filter(model, model_config)
+ 
+-        loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
++        # --- radiance (patch_tp3_pad.py): pad checkpoint tensors with dummy heads before the
++        # sharding weight loaders see them. Returns the iterator untouched unless this model's
++        # config was padded (RADIANCE_TP_PAD).
++        _weights = self.get_all_weights(model_config, model)
++        try:
++            import radiance_tp3pad as _radiance_tp3pad
++        except ImportError:
++            if os.environ.get("RADIANCE_TP_PAD", "").strip() not in ("", "0"):
++                raise
++        else:
++            _weights = _radiance_tp3pad.pad_weights(_weights, model_config)
++        loaded_weights = model.load_weights(_weights)
+ 
+         self.counter_after_loading_weights = time.perf_counter()
+         logger.info_once(
+diff --git a/patched/vllm/model_executor/models/__pycache__/config.cpython-314.pyc b/patched/vllm/model_executor/models/__pycache__/config.cpython-314.pyc
+new file mode 100644
+index 0000000..9564e90
+Binary files /dev/null and b/patched/vllm/model_executor/models/__pycache__/config.cpython-314.pyc differ
+diff --git a/base/vllm/model_executor/models/config.py b/patched/vllm/model_executor/models/config.py
+index ebcbbdf..3ad8788 100644
+--- a/base/vllm/model_executor/models/config.py
++++ b/patched/vllm/model_executor/models/config.py
+@@ -1629,15 +1629,23 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
+                 "Qwen4Exp PLE/QSA does not support dual-batch overlap or microbatching"
+             )
+         spec_config = vllm_config.speculative_config
+-        if spec_config is not None and spec_config.method not in {
+-            "mtp",
+-            "ngram",
+-            "ngram_gpu",
+-        }:
+-            raise NotImplementedError(
+-                "Qwen4Exp speculative decoding supports only its native MTP "
+-                "checkpoint and linear n-gram proposers"
+-            )
++        if spec_config is not None:
++            # --- radiance (qwen4 DFlash2 / upstream vLLM #66787) ---
++            if spec_config.method not in {
++                "mtp",
++                "dflash",
++                "dspark",
++                "ngram",
++                "ngram_gpu",
++            }:
++                raise NotImplementedError(
++                    "Qwen4Exp speculative decoding supports native MTP, DFlash, "
++                    "DSpark, and linear n-gram proposers"
++                )
++            if getattr(spec_config, "enable_adaptive_verification", False):
++                raise ValueError(
++                    "Adaptive verification is not supported for Qwen4Exp GDN layers."
++                )
+ 
+ 
+ class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
+diff --git a/patched/vllm/models/qwen4_exp/amd/__pycache__/model.cpython-314.pyc b/patched/vllm/models/qwen4_exp/amd/__pycache__/model.cpython-314.pyc
+new file mode 100644
+index 0000000..4ba62ec
+Binary files /dev/null and b/patched/vllm/models/qwen4_exp/amd/__pycache__/model.cpython-314.pyc differ
+diff --git a/base/vllm/models/qwen4_exp/amd/model.py b/patched/vllm/models/qwen4_exp/amd/model.py
+index 87f607d..decb089 100644
+--- a/base/vllm/models/qwen4_exp/amd/model.py
++++ b/patched/vllm/models/qwen4_exp/amd/model.py
+@@ -30,11 +30,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     VocabParallelEmbedding,
+ )
+ from vllm.model_executor.models.interfaces import (
++    EagleModelMixin,
+     HasInnerState,
+     IsHybrid,
+     MambaStateShapes,
+     MixtureOfExperts,
+     MultiModalEmbeddings,
++    SupportsEagle3,
+     SupportsHCSP,
+     SupportsLoRA,
+     SupportsMRoPE,
+@@ -203,6 +205,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         self.use_sequence_parallel = (
+             vllm_config.parallel_config.use_sequence_parallel_moe
+         )
++        self.capture_aux_hidden_state = False
++        self.aux_capture_mode = __import__("os").environ.get(
++            "RADIANCE_QWEN4_AUX_TAP", "block_input"
++        )
+         self.ple: Qwen4ExpPLELayer | None = None
+         ple_layer_ids = config.ple_layer_ids
+         if (self.layer_idx + 1) in ple_layer_ids:
+@@ -274,6 +280,17 @@ class Qwen4ExpDecoderLayer(nn.Module):
+             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
+         )
+ 
++    def _hc_stream_mean(
++        self, hidden_states: torch.Tensor, positions: torch.Tensor
++    ) -> torch.Tensor:
++        """Average the completed multi-stream state over its HC streams (radiance / vLLM #66787)."""
++        attn_hc = self.attn_hyper_connection
++        state = hidden_states.unflatten(-1, (attn_hc.hc_count, attn_hc.hidden_size))
++        state = state.mean(dim=-2)
++        if self.use_hc_sequence_parallel:
++            state = sp_all_gather(state)[: positions.shape[-1]]
++        return state
++
+     def forward(
+         self,
+         hidden_states: torch.Tensor,
+@@ -284,8 +301,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
+-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    ) -> (
++        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
++        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
++    ):
+         attn_hc = self.attn_hyper_connection
++        aux_hidden_state = None
+         if self.ple is not None:
+             # PLE adds directly to the multi-stream state, so pending HC state
+             # must be materialized before the addition.
+@@ -294,6 +315,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
+                     hidden_states, prev_block_output, prev_injection
+                 )
+                 prev_block_output = prev_injection = None
++            if self.capture_aux_hidden_state and self.aux_capture_mode == "hc_mean":
++                aux_hidden_state = self._hc_stream_mean(hidden_states, positions)
+ 
+             if input_ids is None or query_start_loc is None or ngram_context is None:
+                 raise RuntimeError("PLE inputs were not prepared")
+@@ -315,6 +338,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
++        if self.capture_aux_hidden_state and aux_hidden_state is None:
++            # --- radiance (vLLM #66787): RadixArk/Qwen4-35B-A3B-Dflash2 expects
++            # the HC-contracted block_input; incoai drafters expect hc_mean. ---
++            if self.aux_capture_mode == "hc_mean":
++                aux_hidden_state = self._hc_stream_mean(hidden_states, positions)
++            else:
++                aux_hidden_state = block_input.clone()
+         if self.layer_type == "linear_attention":
+             attn_out = self.linear_attn(hidden_states=block_input)
+         elif self.layer_type in _QSA_LAYER_TYPES:
+@@ -345,6 +375,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
+                 mlp_out = (
+                     sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
+                 )
++        if aux_hidden_state is not None:
++            return hidden_states, mlp_out, injection, aux_hidden_state
+         return hidden_states, mlp_out, injection
+ 
+ 
+@@ -409,7 +441,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+         "deepstack_input_embeds": 0,
+     }
+ )
+-class Qwen4ExpModel(nn.Module):
++class Qwen4ExpModel(nn.Module, EagleModelMixin):
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+@@ -523,7 +555,12 @@ class Qwen4ExpModel(nn.Module):
+         no prefill, so it has no image rows and `inputs_embeds` is the plain token
+         embedding of `input_ids`.
+         """
+-        if self.mono is None or intermediate_tensors is not None or input_ids is None:
++        if (
++            self.mono is None
++            or intermediate_tensors is not None
++            or input_ids is None
++            or self.aux_hidden_state_layers
++        ):
+             return None
+         step = self.mono.plan(positions)
+         if step is None:
+@@ -535,6 +572,15 @@ class Qwen4ExpModel(nn.Module):
+             return None  # and the stock forward, for the size's PIECEWISE graph
+         return hidden_states
+ 
++    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        if any(layer < 0 or layer > self.config.num_hidden_layers for layer in layers):
++            raise ValueError("Qwen4Exp auxiliary layers must be valid layer indices")
++        super()._set_aux_hidden_state_layers(layers)
++        for layer_idx in range(self.start_layer, self.end_layer):
++            self.layers[layer_idx].capture_aux_hidden_state = (
++                layer_idx > 0 and layer_idx in self.aux_hidden_state_layers
++            )
++
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.embed_tokens(input_ids)
+ 
+@@ -547,7 +593,8 @@ class Qwen4ExpModel(nn.Module):
+         query_start_loc: torch.Tensor | None = None,
+         ngram_context: torch.Tensor | None = None,
+         deepstack_input_embeds: IntermediateTensors | None = None,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
++        aux_hidden_states: list[torch.Tensor] = []
+         if get_pp_group().is_first_rank:
+             if inputs_embeds is not None:
+                 hidden_states = inputs_embeds
+@@ -555,6 +602,8 @@ class Qwen4ExpModel(nn.Module):
+                 if input_ids is None:
+                     raise ValueError("input_ids or inputs_embeds is required")
+                 hidden_states = self.embed_input_ids(input_ids)
++            if 0 in self.aux_hidden_state_layers:
++                aux_hidden_states.append(hidden_states)
+             if self.use_hc_sequence_parallel:
+                 # The MoE padding mask stays unsharded: under torch.compile its
+                 # update would land only after the graph has run.
+@@ -574,7 +623,7 @@ class Qwen4ExpModel(nn.Module):
+             enumerate(self.layers), self.start_layer, self.end_layer
+         ):
+             last_layer = layer
+-            hidden_states, block_output, injection = layer(
++            layer_output = layer(
+                 hidden_states=hidden_states,
+                 prev_block_output=block_output,
+                 prev_injection=injection,
+@@ -583,6 +632,11 @@ class Qwen4ExpModel(nn.Module):
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
+             )
++            if layer_idx > 0 and layer_idx in self.aux_hidden_state_layers:
++                hidden_states, block_output, injection, aux_hidden_state = layer_output
++                aux_hidden_states.append(aux_hidden_state)
++            else:
++                hidden_states, block_output, injection = layer_output
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+             ):
+@@ -649,6 +703,15 @@ class Qwen4ExpModel(nn.Module):
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if self.config.num_hidden_layers in self.aux_hidden_state_layers:
++            final_state = multi_hidden.unflatten(
++                -1, (self.config.hc_count, self.config.hidden_size)
++            ).mean(dim=-2)
++            if self.use_hc_sequence_parallel and self._mtp_hidden_buffer is None:
++                final_state = sp_all_gather(final_state)[:full_num_tokens]
++            aux_hidden_states.append(final_state)
++        if aux_hidden_states:
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -702,6 +765,7 @@ class Qwen4ExpForCausalLM(
+     SupportsLoRA,
+     SupportsMRoPE,
+     SupportsPP,
++    SupportsEagle3,
+     Qwen4ExpMixtureOfExperts,
+     IsHybrid,
+     SupportsReplaySSM,
+diff --git a/patched/vllm/models/qwen4_exp/common/__pycache__/qsa_indexer.cpython-314.pyc b/patched/vllm/models/qwen4_exp/common/__pycache__/qsa_indexer.cpython-314.pyc
+new file mode 100644
+index 0000000..6788fea
+Binary files /dev/null and b/patched/vllm/models/qwen4_exp/common/__pycache__/qsa_indexer.cpython-314.pyc differ
+diff --git a/base/vllm/models/qwen4_exp/common/qsa_indexer.py b/patched/vllm/models/qwen4_exp/common/qsa_indexer.py
+index 89308e9..34f4052 100644
+--- a/base/vllm/models/qwen4_exp/common/qsa_indexer.py
++++ b/patched/vllm/models/qwen4_exp/common/qsa_indexer.py
+@@ -901,7 +901,11 @@ class QSARawKeyCache(_QSAIndexerCache):
+         # the scheduler block size). Anything narrower lets a rejected draft row
+         # overwrite a committed key the next step needs to close the group.
+         span = self.compress_ratio + vllm_config.num_speculative_tokens
+-        capacity = round_up(span, self.compress_ratio)
++        # --- radiance (qwen4 DFlash2 K=7): round up to a power-of-2 multiple of
++        # compress_ratio so capacity (e.g. 16 for K=7) divides block_size. ---
++        capacity = self.compress_ratio
++        while capacity < span:
++            capacity *= 2
+         assert self.cache_config.block_size % capacity == 0, (
+             f"QSA ring capacity {capacity} must divide the attention block "
+             f"size {self.cache_config.block_size}"
+diff --git a/patched/vllm/parser/__pycache__/qwen3.cpython-314.pyc b/patched/vllm/parser/__pycache__/qwen3.cpython-314.pyc
+new file mode 100644
+index 0000000..441b3a6
+Binary files /dev/null and b/patched/vllm/parser/__pycache__/qwen3.cpython-314.pyc differ
+diff --git a/patched/vllm/parser/engine/__pycache__/parser_engine.cpython-314.pyc b/patched/vllm/parser/engine/__pycache__/parser_engine.cpython-314.pyc
+new file mode 100644
+index 0000000..8abb27d
+Binary files /dev/null and b/patched/vllm/parser/engine/__pycache__/parser_engine.cpython-314.pyc differ
+diff --git a/base/vllm/parser/engine/parser_engine.py b/patched/vllm/parser/engine/parser_engine.py
+index e293fe1..40a31ce 100644
+--- a/base/vllm/parser/engine/parser_engine.py
++++ b/patched/vllm/parser/engine/parser_engine.py
+@@ -1257,6 +1257,19 @@ class ParserEngine(Parser):
+                             "arg converter failed (extract): %s", raw_body[:80]
+                         )
+                         args_json = self._extract_args_json(raw_body, name)
++                    else:
++                        # vLLM #47137: a call truncated mid-parameter drops
++                        # the unterminated value under partial=False, but a
++                        # streaming client already received it. When
++                        # partial=True parses further, the body is truncated;
++                        # emit the exact streamed args so non-streaming agrees
++                        # with streaming.
++                        try:
++                            partial_json = converter(raw_body, True)
++                        except (json.JSONDecodeError, ValueError, TypeError):
++                            partial_json = args_json
++                        if partial_json != args_json and slot.streamed_json:
++                            args_json = slot.streamed_json
+                 else:
+                     args_json = self._extract_args_json(raw_body, name)
+             else:
+diff --git a/base/vllm/parser/qwen3.py b/patched/vllm/parser/qwen3.py
+index da7cf20..7a55eb1 100644
+--- a/base/vllm/parser/qwen3.py
++++ b/patched/vllm/parser/qwen3.py
+@@ -356,7 +356,25 @@ class Qwen3Parser(ParserEngine):
+         **kwargs,
+     ) -> None:
+         chat_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
+-        self.thinking_enabled = chat_kwargs.get("enable_thinking", True)
++        # [radiance] agree with the template about thinking, not just enable_thinking.
++        # The froggeric template also pre-closes </think> in the PROMPT for
++        # reasoning_effort in {none, off} and for auto_disable_thinking_with_tools when
++        # tools are present. This parser only sees the OUTPUT, so a pre-closed block
++        # leaves no </think> to find and every token is filed as reasoning -- content
++        # comes back null and the answer hides in `reasoning`. Decide from the same
++        # kwargs the template read; sniffing the output cannot tell "thinking was off"
++        # from "truncated mid-thought", and the latter must stay reasoning.
++        _radiance_effort = chat_kwargs.get("reasoning_effort")
++        _radiance_effort = (
++            str(_radiance_effort).strip().lower()
++            if _radiance_effort is not None
++            else "medium"
++        )
++        self.thinking_enabled = bool(chat_kwargs.get("enable_thinking", True))
++        if _radiance_effort in ("none", "off"):
++            self.thinking_enabled = False
++        if chat_kwargs.get("auto_disable_thinking_with_tools") and tools:
++            self.thinking_enabled = False
+         kwargs.setdefault(
+             "parser_engine_config",
+             qwen3_config(
+diff --git a/patched/vllm/platforms/__pycache__/rocm.cpython-314.pyc b/patched/vllm/platforms/__pycache__/rocm.cpython-314.pyc
+new file mode 100644
+index 0000000..5daa4fb
+Binary files /dev/null and b/patched/vllm/platforms/__pycache__/rocm.cpython-314.pyc differ
+diff --git a/base/vllm/platforms/rocm.py b/patched/vllm/platforms/rocm.py
+index 0eaecb5..9666865 100644
+--- a/base/vllm/platforms/rocm.py
++++ b/patched/vllm/platforms/rocm.py
+@@ -203,6 +203,10 @@ def _get_gcn_arch() -> str:
+     """Get GCN arch via amdsmi (no CUDA init), fallback to torch.cuda.
+     Called once at module level; result stored in _GCN_ARCH.
+     """
++    import os as _os
++    _env = _os.environ.get("RADIANCE_GFX_ARCH") or _os.environ.get("VLLM_ROCM_GCN_ARCH")
++    if _env:
++        return _env
+     try:
+         return _query_gcn_arch_from_amdsmi()
+     except Exception as e:
+diff --git a/patched/vllm/third_party/flash_linear_attention/ops/__pycache__/chunk.cpython-314.pyc b/patched/vllm/third_party/flash_linear_attention/ops/__pycache__/chunk.cpython-314.pyc
+new file mode 100644
+index 0000000..c951e5e
+Binary files /dev/null and b/patched/vllm/third_party/flash_linear_attention/ops/__pycache__/chunk.cpython-314.pyc differ
+diff --git a/patched/vllm/third_party/flash_linear_attention/ops/__pycache__/solve_tril.cpython-314.pyc b/patched/vllm/third_party/flash_linear_attention/ops/__pycache__/solve_tril.cpython-314.pyc
+new file mode 100644
+index 0000000..984df12
+Binary files /dev/null and b/patched/vllm/third_party/flash_linear_attention/ops/__pycache__/solve_tril.cpython-314.pyc differ
+diff --git a/base/vllm/third_party/flash_linear_attention/ops/chunk.py b/patched/vllm/third_party/flash_linear_attention/ops/chunk.py
+index cc7d78e..8de988e 100644
+--- a/base/vllm/third_party/flash_linear_attention/ops/chunk.py
++++ b/patched/vllm/third_party/flash_linear_attention/ops/chunk.py
+@@ -20,6 +20,11 @@ from .utils import FLA_CHUNK_SIZE, SUPPRESS_LEVEL, input_guard
+ from .wy_fast import recompute_w_u_fwd
+ 
+ 
++try:
++    import radiance_gdn as _radiance_gdn
++except Exception:
++    _radiance_gdn = None
++
+ def chunk_gated_delta_rule_fwd(
+     q: torch.Tensor,
+     k: torch.Tensor,
+@@ -51,6 +56,16 @@ def chunk_gated_delta_rule_fwd(
+     A = solve_tril(
+         A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
+     )
++    # --- RADIANCE fused GDN prefill kernel (patch_r4d.py) ---
++    # One kernel for the WY representation, the state scan and the output. It returns None
++    # for any shape it was not compiled for, which leaves the Triton path below untouched.
++    if _radiance_gdn is not None and _radiance_gdn.ENABLED and SUPPRESS_LEVEL < 3:
++        _fused = _radiance_gdn.fused_prefill(
++            q, k, v, A, g, beta, scale, initial_state, output_final_state, cu_seqlens,
++            core_attn_out,
++        )
++        if _fused is not None:
++            return g, _fused[0], A, _fused[1], None, None, None
+     w, u = recompute_w_u_fwd(
+         k=k,
+         v=v,
+diff --git a/base/vllm/third_party/flash_linear_attention/ops/solve_tril.py b/patched/vllm/third_party/flash_linear_attention/ops/solve_tril.py
+index b0dbaf7..286538f 100644
+--- a/base/vllm/third_party/flash_linear_attention/ops/solve_tril.py
++++ b/patched/vllm/third_party/flash_linear_attention/ops/solve_tril.py
+@@ -25,6 +25,16 @@ assert FLA_TRIL_PRECISION in ALLOWED_TRIL_PRECISIONS, (
+ )
+ 
+ 
++@triton.jit
++def _tril_dot(a, b, input_precision: tl.constexpr):
++    # gfx1201 (RDNA4) has no fp32/tf32 matrix-core path, so an fp32-operand dot
++    # lowers to a slow scalar loop. Casting both operands to fp16 selects WMMA.
++    # The block-inverse operands are the L2-normalized-key gram and its unit-
++    # diagonal inverse (all O(1)); the result is stored bf16 downstream, so fp16
++    # (10-bit mantissa) intermediates are strictly finer than the store target.
++    return tl.dot(a.to(tl.float16), b.to(tl.float16))
++
++
+ @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+ @triton.autotune(
+     configs=[
+@@ -177,8 +187,8 @@ def merge_16x16_to_32x32_inverse_kernel(
+     else:
+         b_A_21 = desc.load([i_t * BT + 16, 0]).to(tl.float32)
+ 
+-    b_Ai_21 = -tl.dot(
+-        tl.dot(b_Ai_22, b_A_21, input_precision=DOT_PRECISION),
++    b_Ai_21 = -_tril_dot(
++        _tril_dot(b_Ai_22, b_A_21, input_precision=DOT_PRECISION),
+         b_Ai_11,
+         input_precision=DOT_PRECISION,
+     )
+@@ -329,39 +339,39 @@ def merge_16x16_to_64x64_inverse_kernel(
+         b_A_42 = desc.load([i_t * BT + 48, 16]).to(tl.float32)
+         b_A_43 = desc.load([i_t * BT + 48, 32]).to(tl.float32)
+ 
+-    b_Ai_21 = -tl.dot(
+-        tl.dot(b_Ai_22, b_A_21, input_precision=DOT_PRECISION),
++    b_Ai_21 = -_tril_dot(
++        _tril_dot(b_Ai_22, b_A_21, input_precision=DOT_PRECISION),
+         b_Ai_11,
+         input_precision=DOT_PRECISION,
+     )
+-    b_Ai_32 = -tl.dot(
+-        tl.dot(b_Ai_33, b_A_32, input_precision=DOT_PRECISION),
++    b_Ai_32 = -_tril_dot(
++        _tril_dot(b_Ai_33, b_A_32, input_precision=DOT_PRECISION),
+         b_Ai_22,
+         input_precision=DOT_PRECISION,
+     )
+-    b_Ai_43 = -tl.dot(
+-        tl.dot(b_Ai_44, b_A_43, input_precision=DOT_PRECISION),
++    b_Ai_43 = -_tril_dot(
++        _tril_dot(b_Ai_44, b_A_43, input_precision=DOT_PRECISION),
+         b_Ai_33,
+         input_precision=DOT_PRECISION,
+     )
+ 
+-    b_Ai_31 = -tl.dot(
++    b_Ai_31 = -_tril_dot(
+         b_Ai_33,
+-        tl.dot(b_A_31, b_Ai_11, input_precision=DOT_PRECISION)
+-        + tl.dot(b_A_32, b_Ai_21, input_precision=DOT_PRECISION),
++        _tril_dot(b_A_31, b_Ai_11, input_precision=DOT_PRECISION)
++        + _tril_dot(b_A_32, b_Ai_21, input_precision=DOT_PRECISION),
+         input_precision=DOT_PRECISION,
+     )
+-    b_Ai_42 = -tl.dot(
++    b_Ai_42 = -_tril_dot(
+         b_Ai_44,
+-        tl.dot(b_A_42, b_Ai_22, input_precision=DOT_PRECISION)
+-        + tl.dot(b_A_43, b_Ai_32, input_precision=DOT_PRECISION),
++        _tril_dot(b_A_42, b_Ai_22, input_precision=DOT_PRECISION)
++        + _tril_dot(b_A_43, b_Ai_32, input_precision=DOT_PRECISION),
+         input_precision=DOT_PRECISION,
+     )
+-    b_Ai_41 = -tl.dot(
++    b_Ai_41 = -_tril_dot(
+         b_Ai_44,
+-        tl.dot(b_A_41, b_Ai_11, input_precision=DOT_PRECISION)
+-        + tl.dot(b_A_42, b_Ai_21, input_precision=DOT_PRECISION)
+-        + tl.dot(b_A_43, b_Ai_31, input_precision=DOT_PRECISION),
++        _tril_dot(b_A_41, b_Ai_11, input_precision=DOT_PRECISION)
++        + _tril_dot(b_A_42, b_Ai_21, input_precision=DOT_PRECISION)
++        + _tril_dot(b_A_43, b_Ai_31, input_precision=DOT_PRECISION),
+         input_precision=DOT_PRECISION,
+     )
+ 
+diff --git a/patched/vllm/v1/core/sched/__pycache__/async_scheduler.cpython-314.pyc b/patched/vllm/v1/core/sched/__pycache__/async_scheduler.cpython-314.pyc
+new file mode 100644
+index 0000000..4058696
+Binary files /dev/null and b/patched/vllm/v1/core/sched/__pycache__/async_scheduler.cpython-314.pyc differ
+diff --git a/patched/vllm/v1/core/sched/__pycache__/scheduler.cpython-314.pyc b/patched/vllm/v1/core/sched/__pycache__/scheduler.cpython-314.pyc
+new file mode 100644
+index 0000000..071561f
+Binary files /dev/null and b/patched/vllm/v1/core/sched/__pycache__/scheduler.cpython-314.pyc differ
+diff --git a/base/vllm/v1/core/sched/async_scheduler.py b/patched/vllm/v1/core/sched/async_scheduler.py
+index 142c82e..657bd1b 100644
+--- a/base/vllm/v1/core/sched/async_scheduler.py
++++ b/patched/vllm/v1/core/sched/async_scheduler.py
+@@ -49,6 +49,12 @@ class AsyncScheduler(Scheduler):
+             # Add placeholders for the new draft/spec tokens.
+             # We will update the actual spec token ids in the worker process.
+             request.spec_token_ids = spec_token_placeholders
++            # RADIANCE (patch_async_dynwidth.py): dynamic verify-width cap under async scheduling.
++            # The placeholder list is shared and read-only -- copy before the cap trims it.
++            _rad_cap = getattr(self, "_radiance_cap_spec_width", None)
++            if _rad_cap is not None and request.spec_token_ids:
++                request.spec_token_ids = list(spec_token_placeholders)
++                _rad_cap(request)
+ 
+             # Set the next step index in which this request is eligible to be
+             # scheduled for decode (for PP microbatching).
+diff --git a/base/vllm/v1/core/sched/scheduler.py b/patched/vllm/v1/core/sched/scheduler.py
+index 32f93ff..b82c00b 100644
+--- a/base/vllm/v1/core/sched/scheduler.py
++++ b/patched/vllm/v1/core/sched/scheduler.py
+@@ -802,6 +802,10 @@ class Scheduler(SchedulerInterface):
+                 long_prefill_token_threshold, input_budget // num_eligible_reqs
+             )
+ 
++        # radiance: the cap exists to keep decodes moving; with nothing
++        # decoding, prompts prefill first come, first served at full chunk size.
++        if _RAD_BUSY_MIN > 0 and not any(not r.is_prefill_chunk for r in self.running):
++            long_prefill_token_threshold = 0
+         # First, schedule the RUNNING requests.
+         req_index = 0
+         while req_index < len(self.running) and token_budget > 0:
+@@ -822,7 +826,11 @@ class Scheduler(SchedulerInterface):
+                 req_index += 1
+                 continue
+ 
+-            if defer_prefills and request.is_prefill_chunk:
++            if (
++                defer_prefills
++                and request.is_prefill_chunk
++                and _radiance_long_prefill(request.num_tokens - request.num_computed_tokens)
++            ):
+                 # DP prefill balancing: defer this in-progress prefill chunk to a
+                 # cadence-aligned step; decodes still run to fill this step.
+                 req_index += 1
+@@ -839,7 +847,10 @@ class Scheduler(SchedulerInterface):
+                 + request.num_output_placeholders
+                 - request.num_computed_tokens
+             )
+-            if 0 < long_prefill_token_threshold < num_new_tokens:
++            if (
++                0 < long_prefill_token_threshold < num_new_tokens
++                and _radiance_long_prefill(num_new_tokens)
++            ):
+                 num_new_tokens = long_prefill_token_threshold
+             num_new_tokens = min(
+                 num_new_tokens, token_budget, input_budget - draft_slots
+@@ -1353,6 +1364,7 @@ class Scheduler(SchedulerInterface):
+                 elif (
+                     defer_prefills
+                     and effective_computed_tokens < request.num_tokens - 1
++                    and _radiance_long_prefill(request.num_tokens - effective_computed_tokens)
+                 ):
+                     # DP prefill balancing: defer this step's local prefill
+                     # compute to a cadence-aligned step.
+@@ -1395,7 +1407,10 @@ class Scheduler(SchedulerInterface):
+                             num_new_tokens = padded_num_tokens
+                             pad_spec_decode = True
+ 
+-                    if 0 < long_prefill_token_threshold < num_new_tokens:
++                    if (
++                        0 < long_prefill_token_threshold < num_new_tokens
++                        and _radiance_long_prefill(num_new_tokens)
++                    ):
+                         num_new_tokens = long_prefill_token_threshold
+ 
+                     # chunked prefill has to be enabled explicitly to allow
+@@ -2511,6 +2526,7 @@ class Scheduler(SchedulerInterface):
+                 num_sampled = self.num_sampled_tokens_per_step
+                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
++                self._radiance_dynw_observe(request, num_accepted, num_draft_tokens)
+                 # Rejections roll back num_computed_tokens (and, under async
+                 # scheduling, num_output_placeholders, which covers the spec
+                 # tokens). A stale rejection count predates the preemption
+@@ -3147,6 +3163,7 @@ class Scheduler(SchedulerInterface):
+             request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
+                 request, spec_token_ids
+             )
++            self._radiance_cap_spec_width(request)
+ 
+     def update_draft_token_ids_in_output(
+         self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput
+@@ -4111,3 +4128,111 @@ class Scheduler(SchedulerInterface):
+         self.failed_recving_kv_req_ids |= async_failed_req_ids
+         # Return sync affected IDs to skip in update_from_output
+         return sync_failed_req_ids
++
++
++# ---- RADIANCE busy-prefill policy -------------------------------------------------------------
++# --long-prefill-token-threshold and --prefill-schedule-interval keep decoding sessions alive
++# while a long prompt prefills, but as shipped they also slow every short prefill (the few
++# thousand new tokens of an agent turn) and make concurrent cold prompts advance in lockstep.
++# With RADIANCE_BUSY_PREFILL_MIN_TOKENS=N (> 0) a prefill with at most N tokens left is neither
++# capped nor deferred, and the cap applies only while something is decoding. 0 = stock behaviour.
++import os as _rad_busy_os
++
++_RAD_BUSY_MIN = int(_rad_busy_os.environ.get("RADIANCE_BUSY_PREFILL_MIN_TOKENS", "0") or 0)
++
++
++def _radiance_long_prefill(remaining_tokens: int) -> bool:
++    return _RAD_BUSY_MIN <= 0 or remaining_tokens > _RAD_BUSY_MIN
++
++
++# ---- RADIANCE dynamic verify width (patch_dynwidth.py) --------------------------------------
++import math as _rad_math
++import os as _rad_os
++
++_RAD_DYNW = _rad_os.environ.get("RADIANCE_DYNAMIC_WIDTH", "0") == "1"
++_RAD_DYNW_ALPHA = float(_rad_os.environ.get("RADIANCE_DYNW_ALPHA", "0.35"))
++_RAD_DYNW_MARGIN = int(_rad_os.environ.get("RADIANCE_DYNW_MARGIN", "2"))
++_RAD_DYNW_MIN = int(_rad_os.environ.get("RADIANCE_DYNW_MIN", "2"))
++_RAD_DYNW_MIN_BATCH = int(_rad_os.environ.get("RADIANCE_DYNW_MIN_BATCH", "3"))
++
++
++def _radiance_dynw_observe(self, request, num_accepted, num_draft_tokens):
++    if not _RAD_DYNW or num_draft_tokens <= 0:
++        return
++    # Full acceptance of a capped width is evidence the cap binds; observe one above it so the
++    # EMA can climb back out of its own shadow.
++    obs = float(num_accepted) + (1.0 if num_accepted >= num_draft_tokens else 0.0)
++    ema = getattr(request, "_rad_dynw_ema", None)
++    request._rad_dynw_ema = (
++        obs if ema is None else _RAD_DYNW_ALPHA * obs + (1.0 - _RAD_DYNW_ALPHA) * ema
++    )
++
++
++def _radiance_cap_spec_width(self, request):
++    if not _RAD_DYNW or not request.spec_token_ids:
++        return
++    # The cap only pays where the batch's summed verify rows cross real cost boundaries; below
++    # M ~ 16 the decode GEMMs are weight-stream-bound and M-invariant, so capping a lone stream
++    # (or a pair) saves nothing and can only truncate a token that would have accepted -- the
++    # measured conc-2 dip. Gate the CAP on batch size, never the EMA observation above: history
++    # stays warm at every concurrency, so caps apply instantly the moment a batch forms.
++    if len(self.running) < _RAD_DYNW_MIN_BATCH:
++        return
++    ema = getattr(request, "_rad_dynw_ema", None)
++    if ema is None:
++        return                       # cold start: full width until there is evidence
++    w = int(_rad_math.ceil(ema)) + _RAD_DYNW_MARGIN
++    if w < _RAD_DYNW_MIN:
++        w = _RAD_DYNW_MIN
++    if w < len(request.spec_token_ids):
++        del request.spec_token_ids[w:]
++
++
++Scheduler._radiance_dynw_observe = _radiance_dynw_observe
++Scheduler._radiance_cap_spec_width = _radiance_cap_spec_width
++
++
++# ---- RADIANCE step trace (patch_step_trace.py) ----------------------------------------------
++import os as _rt_os, time as _rt_time
++_RT_N = int(_rt_os.environ.get("RADIANCE_STEP_TRACE", "0") or 0)
++if _RT_N > 0:
++    from vllm.logger import init_logger as _rt_init_logger
++    _rt_log = _rt_init_logger("vllm.radiance.steptrace")
++    _RTS = {"sch": [], "upd": [], "period": [], "gap": [], "n": 0, "last_sch": None, "last_upd_end": None}
++    _rt_orig_schedule = Scheduler.schedule
++    _rt_orig_update = Scheduler.update_from_output
++
++    import statistics as _rt_stats
++
++    def _rt_fmt(v):
++        return f"{1000 * _rt_stats.median(v):6.2f}/{1000 * max(v):7.2f}" if v else "   -  /   -   "
++
++    def _rt_schedule(self, *a, **k):
++        t0 = _rt_time.perf_counter()
++        if _RTS["last_sch"] is not None:
++            _RTS["period"].append(t0 - _RTS["last_sch"])
++        if _RTS["last_upd_end"] is not None:
++            _RTS["gap"].append(t0 - _RTS["last_upd_end"])
++            _RTS["last_upd_end"] = None
++        _RTS["last_sch"] = t0
++        r = _rt_orig_schedule(self, *a, **k)
++        _RTS["sch"].append(_rt_time.perf_counter() - t0)
++        return r
++
++    def _rt_update(self, *a, **k):
++        t0 = _rt_time.perf_counter()
++        r = _rt_orig_update(self, *a, **k)
++        t1 = _rt_time.perf_counter()
++        _RTS["upd"].append(t1 - t0)
++        _RTS["last_upd_end"] = t1
++        _RTS["n"] += 1
++        if _RTS["n"] % _RT_N == 0:
++            _rt_log.info(
++                "engine steps=%d  median/max ms  schedule %s | update_from_output %s | sched_period %s | upd_end->next_sched %s | running=%d",
++                _RTS["n"], _rt_fmt(_RTS["sch"]), _rt_fmt(_RTS["upd"]), _rt_fmt(_RTS["period"]), _rt_fmt(_RTS["gap"]), len(self.running))
++            for key in ("sch", "upd", "period", "gap"):
++                _RTS[key].clear()
++        return r
++
++    Scheduler.schedule = _rt_schedule
++    Scheduler.update_from_output = _rt_update
+diff --git a/patched/vllm/v1/engine/__pycache__/core.cpython-314.pyc b/patched/vllm/v1/engine/__pycache__/core.cpython-314.pyc
+new file mode 100644
+index 0000000..bb3aad4
+Binary files /dev/null and b/patched/vllm/v1/engine/__pycache__/core.cpython-314.pyc differ
+diff --git a/base/vllm/v1/engine/core.py b/patched/vllm/v1/engine/core.py
+index 04f19cc..f7d9767 100644
+--- a/base/vllm/v1/engine/core.py
++++ b/patched/vllm/v1/engine/core.py
+@@ -3222,3 +3222,42 @@ class EngineCoreActor(EngineCoreActorMixin, EngineCoreProc):
+             collect_stats,
+             engine_index=dp_rank,
+         )
++
++
++# ---- RADIANCE step trace (patch_step_trace.py) ----------------------------------------------
++import os as _rt_os, time as _rt_time
++_RT_N = int(_rt_os.environ.get("RADIANCE_STEP_TRACE", "0") or 0)
++if _RT_N > 0:
++    from vllm.logger import init_logger as _rt_init_logger
++    _rt_log = _rt_init_logger("vllm.radiance.steptrace")
++    _rt_orig_init = EngineCore.__init__
++
++    def _rt_init(self, vllm_config, *a, **k):
++        _rt_orig_init(self, vllm_config, *a, **k)
++        try:
++            _rt_log.info(
++                "engine: batch_queue_size=%s step_fn=%s scheduler=%s async_scheduling=%s max_concurrent_batches=%s v2_runner=%s pp=%s",
++                self.batch_queue_size, getattr(self.step_fn, "__name__", "?"), type(self.scheduler).__name__,
++                vllm_config.scheduler_config.async_scheduling, vllm_config.max_concurrent_batches,
++                vllm_config.use_v2_model_runner, vllm_config.parallel_config.pipeline_parallel_size)
++        except Exception as e:  # never let tracing kill the engine
++            _rt_log.info("engine trace init failed: %r", e)
++        if self.batch_queue is not None:
++            _orig_swbq = self.step_with_batch_queue
++            _RTQ = {"entry": [], "dur": [], "early": 0, "n": 0}
++
++            def _swbq():
++                n0 = len(self.batch_queue); t0 = _rt_time.perf_counter()
++                r = _orig_swbq()
++                dt = _rt_time.perf_counter() - t0
++                _RTQ["entry"].append(n0); _RTQ["dur"].append(dt); _RTQ["n"] += 1
++                if dt < 0.002: _RTQ["early"] += 1
++                if _RTQ["n"] % (2 * _RT_N) == 0:
++                    e = _RTQ["entry"]
++                    _rt_log.info("engine step_with_batch_queue: calls=%d entry_len0=%d entry_len1=%d entry_len2=%d fast(<2ms)=%d median_dur=%.2fms",
++                                 len(e), e.count(0), e.count(1), e.count(2), _RTQ["early"], 1000 * sorted(_RTQ["dur"])[len(e) // 2])
++                    _RTQ["entry"].clear(); _RTQ["dur"].clear(); _RTQ["early"] = 0
++                return r
++            self.step_fn = _swbq
++
++    EngineCore.__init__ = _rt_init
+diff --git a/patched/vllm/v1/worker/__pycache__/gpu_worker.cpython-314.pyc b/patched/vllm/v1/worker/__pycache__/gpu_worker.cpython-314.pyc
+new file mode 100644
+index 0000000..d4a32ad
+Binary files /dev/null and b/patched/vllm/v1/worker/__pycache__/gpu_worker.cpython-314.pyc differ
+diff --git a/patched/vllm/v1/worker/gpu/__pycache__/async_utils.cpython-314.pyc b/patched/vllm/v1/worker/gpu/__pycache__/async_utils.cpython-314.pyc
+new file mode 100644
+index 0000000..9a9459f
+Binary files /dev/null and b/patched/vllm/v1/worker/gpu/__pycache__/async_utils.cpython-314.pyc differ
+diff --git a/patched/vllm/v1/worker/gpu/__pycache__/model_runner.cpython-314.pyc b/patched/vllm/v1/worker/gpu/__pycache__/model_runner.cpython-314.pyc
+new file mode 100644
+index 0000000..2bfda30
+Binary files /dev/null and b/patched/vllm/v1/worker/gpu/__pycache__/model_runner.cpython-314.pyc differ
+diff --git a/base/vllm/v1/worker/gpu/async_utils.py b/patched/vllm/v1/worker/gpu/async_utils.py
+index 21c5a8c..4651f26 100644
+--- a/base/vllm/v1/worker/gpu/async_utils.py
++++ b/patched/vllm/v1/worker/gpu/async_utils.py
+@@ -321,3 +321,30 @@ def stream(to_stream: torch.Stream, from_stream: torch.Stream):
+         yield
+     finally:
+         torch.accelerator.set_stream(from_stream)
++
++
++# ---- RADIANCE step trace (patch_step_trace.py) ----------------------------------------------
++import os as _rt_os, time as _rt_time
++_RT_OUT = {"wait": [], "iv": [], "last": None}
++if int(_rt_os.environ.get("RADIANCE_STEP_TRACE", "0") or 0) > 0:
++    _rt_orig_get_output = AsyncOutput.get_output
++    _rt_orig_ao_init = AsyncOutput.__init__
++
++    def _rt_ao_init(self, *a, **k):
++        self._rt_ev_mid = torch.cuda.Event(enable_timing=True)
++        self._rt_ev_mid.record()  # main stream: sampler enqueued, drafter not yet
++        _rt_orig_ao_init(self, *a, **k)
++
++    AsyncOutput.__init__ = _rt_ao_init
++
++    def _rt_get_output(self):
++        t0 = _rt_time.perf_counter()
++        self.copy_event.synchronize()
++        t1 = _rt_time.perf_counter()
++        _RT_OUT["wait"].append(t1 - t0)
++        if _RT_OUT["last"] is not None:
++            _RT_OUT["iv"].append(t1 - _RT_OUT["last"])
++        _RT_OUT["last"] = t1
++        return _rt_orig_get_output(self)
++
++    AsyncOutput.get_output = _rt_get_output
+diff --git a/base/vllm/v1/worker/gpu/model_runner.py b/patched/vllm/v1/worker/gpu/model_runner.py
+index dde623a..bdb8296 100644
+--- a/base/vllm/v1/worker/gpu/model_runner.py
++++ b/patched/vllm/v1/worker/gpu/model_runner.py
+@@ -428,6 +428,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     model_config=self.vllm_config.model_config,
+                 )
+             log_layer_backends(self.model, self.vllm_config.model_config)
++            # RADIANCE (patch_gdn_merge_inproj.py): merge each GDN layer's two input
++            # projections into one GEMM. Only for a freshly loaded model.
++            if model is None:
++                import radiance_gdnmerge as _radiance_gdnmerge
++                _radiance_gdnmerge.merge_model(self.model)
+             if self.lora_config:
+                 self.model = self.load_lora_model(
+                     self.model, self.vllm_config, self.device
+@@ -1764,7 +1769,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             logits = logits[:, : self.vocab_size]
+         else:
+             sample_hidden_states = hidden_states[input_batch.logits_indices]
+-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
++            # --- RADIANCE int2 verify head (patch_verify_head.py) ---
++            try:
++                import radiance_verifyhead as _radiance_vh
++                _radiance_vh.before_compute_logits(self, input_batch, grammar_output)
++            except Exception as _e:
++                if not getattr(type(self), "_radiance_vh_err", False):
++                    type(self)._radiance_vh_err = True   # once: a radiance verify-head failure is not silent
++                    import traceback; traceback.print_exc()
++                _radiance_vh = None
++            try:
++                logits = self.model_state.compute_sample_logits(sample_hidden_states)
++            finally:
++                if _radiance_vh is not None:
++                    _radiance_vh.after_compute_logits()
+ 
+         if self.masked_token_ids is not None:
+             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
+diff --git a/patched/vllm/v1/worker/gpu/spec_decode/dflash/__pycache__/utils.cpython-314.pyc b/patched/vllm/v1/worker/gpu/spec_decode/dflash/__pycache__/utils.cpython-314.pyc
+new file mode 100644
+index 0000000..a70244c
+Binary files /dev/null and b/patched/vllm/v1/worker/gpu/spec_decode/dflash/__pycache__/utils.cpython-314.pyc differ
+diff --git a/base/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/patched/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+index 87851ae..40d6b9c 100644
+--- a/base/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/patched/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -42,9 +42,20 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+     )
+     draft_vllm_config = speculative_config.apply_draft_eplb_overrides(draft_vllm_config)
+     with set_model_tag("dflash_head"):
+-        dflash_model = get_model(
+-            vllm_config=draft_vllm_config, model_config=draft_model_config
+-        )
++        # --- RADIANCE 4-bit drafter weights (patch_dflash_w4.py) ---
++        try:
++            import radiance_w4 as _radiance_w4
++        except Exception:
++            _radiance_w4 = None
++        if _radiance_w4 is not None:
++            _radiance_w4.begin_draft()
++        try:
++            dflash_model = get_model(
++                vllm_config=draft_vllm_config, model_config=draft_model_config
++            )
++        finally:
++            if _radiance_w4 is not None:
++                _radiance_w4.end_draft()
+ 
+     target_language_model = (
+         target_model.get_language_model()
+diff --git a/base/vllm/v1/worker/gpu_worker.py b/patched/vllm/v1/worker/gpu_worker.py
+index fb7d00e..6edcaae 100644
+--- a/base/vllm/v1/worker/gpu_worker.py
++++ b/patched/vllm/v1/worker/gpu_worker.py
+@@ -1976,3 +1976,63 @@ def init_worker_distributed_environment(
+     # Init ec connector here before KV caches init
+     # NOTE: We do not init KV caches for Encoder-only instance in EPD disagg mode
+     ensure_ec_transfer_initialized(vllm_config)
++
++
++# ---- RADIANCE step trace (patch_step_trace.py) ----------------------------------------------
++import os as _rt_os, time as _rt_time
++_RT_N = int(_rt_os.environ.get("RADIANCE_STEP_TRACE", "0") or 0)
++if _RT_N > 0:
++    from vllm.logger import init_logger as _rt_init_logger
++    _rt_log = _rt_init_logger("vllm.radiance.steptrace")
++    import statistics as _rt_stats, torch as _rt_torch
++    _RT = {"em": [], "st": [], "rpc": [], "gpu": [], "tail": [], "toks": [], "evs": [], "n": 0, "last_st_end": None}
++    _rt_orig_em = Worker.execute_model
++    _rt_orig_st = Worker.sample_tokens
++
++    def _rt_fmt(v):
++        return f"{1000 * _rt_stats.median(v):6.2f}/{1000 * max(v):7.2f}" if v else "   -  /   -   "
++
++    def _rt_execute_model(self, *a, **k):
++        t0 = _rt_time.perf_counter()
++        if _RT["last_st_end"] is not None:
++            _RT["rpc"].append(t0 - _RT["last_st_end"])
++            _RT["last_st_end"] = None
++        so = a[0] if a else k.get("scheduler_output")
++        _RT["toks"].append(float(getattr(so, "total_num_scheduled_tokens", 0) or 0) / 1000.0)
++        ev_s = _rt_torch.cuda.Event(enable_timing=True); ev_s.record()
++        _RT["cur_ev"] = ev_s
++        r = _rt_orig_em(self, *a, **k)
++        _RT["em"].append(_rt_time.perf_counter() - t0)
++        return r
++
++    def _rt_sample_tokens(self, *a, **k):
++        t0 = _rt_time.perf_counter()
++        r = _rt_orig_st(self, *a, **k)
++        t1 = _rt_time.perf_counter()
++        _RT["st"].append(t1 - t0)
++        ev_e = _rt_torch.cuda.Event(enable_timing=True); ev_e.record()
++        ev_mid = getattr(r, "_rt_ev_mid", None)
++        if _RT.get("cur_ev") is not None:
++            _RT["evs"].append((_RT.pop("cur_ev"), ev_mid, ev_e))
++        done = [p for p in _RT["evs"] if p[2].query()]
++        for p in done:
++            _RT["gpu"].append(p[0].elapsed_time(p[2]) / 1000.0)
++            if p[1] is not None:
++                _RT["tail"].append(p[1].elapsed_time(p[2]) / 1000.0)
++            _RT["evs"].remove(p)
++        _RT["last_st_end"] = t1
++        _RT["n"] += 1
++        if _RT["n"] % _RT_N == 0:
++            from vllm.v1.worker.gpu import async_utils as _au
++            o = getattr(_au, "_RT_OUT", {"wait": [], "iv": []})
++            _rt_log.info(
++                "rank%d steps=%d  median/max ms  exec_model %s | sample_tok %s | rpc_wait %s | gpu_span %s | drafter_tail %s | out_wait %s | out_iv %s | toks/step %s",
++                getattr(self, "rank", -1), _RT["n"], _rt_fmt(_RT["em"]), _rt_fmt(_RT["st"]), _rt_fmt(_RT["rpc"]), _rt_fmt(_RT["gpu"]), _rt_fmt(_RT["tail"]),
++                _rt_fmt(o["wait"]), _rt_fmt(o["iv"]), _rt_fmt(_RT["toks"]))
++            _RT["em"].clear(); _RT["st"].clear(); _RT["rpc"].clear(); _RT["gpu"].clear(); _RT["tail"].clear(); _RT["toks"].clear()
++            o["wait"].clear(); o["iv"].clear()
++        return r
++
++    Worker.execute_model = _rt_execute_model
++    Worker.sample_tokens = _rt_sample_tokens
++    _rt_log.info("RADIANCE_STEP_TRACE=%d armed (Worker.execute_model / sample_tokens / AsyncOutput.get_output wrapped)", _RT_N)
