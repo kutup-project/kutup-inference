@@ -156,18 +156,31 @@ def _radiance_hc_combine_and_mix(
     )
     if res is not None:
         return res
-    out, xn = _hc_combine_norm(
+    cn = _rhc.run_combine_norm_prefill(
         residual, block_output, injection, norm_weight, eps, hc_count
     )
+    if cn is not None:
+        out, xn = cn
+    else:
+        out, xn = _hc_combine_norm(
+            residual, block_output, injection, norm_weight, eps, hc_count
+        )
     down = rocm_unquantized_gemm_impl(xn, w_down)
-    lowrank = _hc_silu(down[:, :hc_lowrank], hc_count)
-    gate = rocm_unquantized_gemm_impl(lowrank, w_up)
-    block_input = _hc_gate_mix(xn, gate, hc_count)
-    new_inj = (
-        down[:, hc_lowrank : hc_lowrank + n_inject].contiguous()
-        if n_inject > 0
-        else residual.new_empty((residual.shape[0], 0))
-    )
+    si = _rhc.run_silu_split_inj(down, hc_lowrank, n_inject, hc_count)
+    if si is not None:
+        lowrank, new_inj = si
+    else:
+        lowrank = _hc_silu(down[:, :hc_lowrank], hc_count)
+        new_inj = (
+            down[:, hc_lowrank : hc_lowrank + n_inject].contiguous()
+            if n_inject > 0
+            else residual.new_empty((residual.shape[0], 0))
+        )
+    if hc_up_gate_mix_supported(w_up, hc_count):
+        block_input = hc_up_gate_mix(lowrank, xn, w_up)
+    else:
+        gate = rocm_unquantized_gemm_impl(lowrank, w_up)
+        block_input = _hc_gate_mix(xn, gate, hc_count)
     return out, block_input, new_inj
 
 

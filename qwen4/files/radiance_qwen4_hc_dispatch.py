@@ -115,3 +115,87 @@ def run_combine_and_mix(
         torch.cuda.current_stream().cuda_stream,
     )
     return out, bi, new_inj
+
+
+_PREFILL_LOGGED = False
+
+
+def run_combine_norm_prefill(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    hc_count: int,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fast native gfx1201 single-CTA-per-row combine+GemmaRMSNorm for prefill (H=2048, HC=4)."""
+    global _PREFILL_LOGGED
+    if not ENABLED or _EXT is None:
+        return None
+    M, HH = int(residual.shape[0]), int(residual.shape[1])
+    if (
+        M <= 0
+        or hc_count != 4
+        or HH != 8192
+        or residual.dtype != torch.bfloat16
+        or block_output.dtype != torch.bfloat16
+        or injection.dtype != torch.bfloat16
+        or norm_weight.dtype != torch.bfloat16
+        or not residual.is_contiguous()
+        or not block_output.is_contiguous()
+        or not injection.is_contiguous()
+        or not norm_weight.is_contiguous()
+    ):
+        return None
+    out = torch.empty_like(residual)
+    xn = torch.empty_like(residual)
+    w_shared = 1 if int(norm_weight.numel()) == 2048 else 0
+    if not _PREFILL_LOGGED:
+        _PREFILL_LOGGED = True
+        sys.stderr.write(
+            "[radiance.qwen4_hc] native gfx1201 prefill combine_norm + fused silu_inj + hc_up_gate_mix LIVE (H=2048, HC=4)\n"
+        )
+        sys.stderr.flush()
+    _EXT.launch_hc_combine_norm_prefill(
+        residual.data_ptr(),
+        block_output.data_ptr(),
+        injection.data_ptr(),
+        norm_weight.data_ptr(),
+        out.data_ptr(),
+        xn.data_ptr(),
+        M, w_shared, float(eps),
+        torch.cuda.current_stream().cuda_stream,
+    )
+    return out, xn
+
+
+def run_silu_split_inj(
+    down: torch.Tensor,
+    hc_lowrank: int,
+    n_inject: int,
+    hc_count: int,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fused _hc_silu(down[:, :LR] / HC) + contiguous injection slice in one HIP launch."""
+    if not ENABLED or _EXT is None:
+        return None
+    M = int(down.shape[0])
+    if (
+        M <= 0
+        or hc_lowrank != 256
+        or down.dtype != torch.bfloat16
+        or down.stride(1) != 1
+        or n_inject < 0
+        or n_inject > 16
+    ):
+        return None
+    lowrank = torch.empty((M, hc_lowrank), dtype=torch.bfloat16, device=down.device)
+    new_inj = torch.empty((M, n_inject), dtype=torch.bfloat16, device=down.device)
+    _EXT.launch_hc_silu_split_inj(
+        down.data_ptr(),
+        lowrank.data_ptr(),
+        new_inj.data_ptr() if n_inject > 0 else 0,
+        int(down.stride(0)),
+        M, hc_lowrank, n_inject, hc_count,
+        torch.cuda.current_stream().cuda_stream,
+    )
+    return lowrank, new_inj
