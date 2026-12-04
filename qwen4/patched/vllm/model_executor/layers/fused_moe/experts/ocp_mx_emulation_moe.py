@@ -258,6 +258,29 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
         assert w2.dtype == torch.uint8
 
         w1_scale, w2_scale = self.w1_scale_val, self.w2_scale_val
+        # --- radiance: native gfx1201 fused MXFP4 W4A16 MoE (no BF16 weight dequant) ---
+        if (
+            self.ocp_mx_scheme.startswith("w_mxfp4")  # type: ignore[union-attr]
+            and activation == MoEActivation.SILU
+            and expert_map is None
+            and self._lora_context is None
+            and self.quant_config.w1_bias is None
+            and self.quant_config.w2_bias is None
+        ):
+            import radiance_mxfp4_moe_dispatch as _radiance_moe
+
+            if _radiance_moe.maybe_apply_mxfp4_moe(
+                output=output,
+                hidden_states=hidden_states,
+                w1=w1,
+                w2=w2,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+            ):
+                return
         # Dequantizing every local expert writes the whole layer in bf16/fp16
         # on each call. Dequantize only the batch's experts where possible.
         routed = None

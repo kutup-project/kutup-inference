@@ -1,7 +1,3 @@
-diff --git a/patched/vllm/__pycache__/_aiter_ops.cpython-314.pyc b/patched/vllm/__pycache__/_aiter_ops.cpython-314.pyc
-new file mode 100644
-index 0000000..d080490
-Binary files /dev/null and b/patched/vllm/__pycache__/_aiter_ops.cpython-314.pyc differ
 diff --git a/base/vllm/_aiter_ops.py b/patched/vllm/_aiter_ops.py
 index 7a9ecdb..2e2556d 100644
 --- a/base/vllm/_aiter_ops.py
@@ -18,10 +14,6 @@ index 7a9ecdb..2e2556d 100644
      return False
  
  
-diff --git a/patched/vllm/compilation/passes/fusion/__pycache__/rocm_aiter_fusion.cpython-314.pyc b/patched/vllm/compilation/passes/fusion/__pycache__/rocm_aiter_fusion.cpython-314.pyc
-new file mode 100644
-index 0000000..25c815d
-Binary files /dev/null and b/patched/vllm/compilation/passes/fusion/__pycache__/rocm_aiter_fusion.cpython-314.pyc differ
 diff --git a/base/vllm/compilation/passes/fusion/rocm_aiter_fusion.py b/patched/vllm/compilation/passes/fusion/rocm_aiter_fusion.py
 index f3167af..746c16c 100644
 --- a/base/vllm/compilation/passes/fusion/rocm_aiter_fusion.py
@@ -44,10 +36,6 @@ index f3167af..746c16c 100644
  class AiterRMSFp8GroupQuantPattern(AiterRMSNormQuantPattern):
      """This pattern fuses aiter rms_norm & group fp8 quant custom
      ops into an aiter rms_norm_group_fp8_quant op.
-diff --git a/patched/vllm/config/__pycache__/model.cpython-314.pyc b/patched/vllm/config/__pycache__/model.cpython-314.pyc
-new file mode 100644
-index 0000000..992f030
-Binary files /dev/null and b/patched/vllm/config/__pycache__/model.cpython-314.pyc differ
 diff --git a/base/vllm/config/model.py b/patched/vllm/config/model.py
 index 2894995..a4b708c 100644
 --- a/base/vllm/config/model.py
@@ -83,14 +71,6 @@ index a41ca27..ae74112 100644
  
          if self.apply_input_quant:
              q_input, input_scale = self.quant_fp8(
-diff --git a/patched/vllm/model_executor/kernels/linear/scaled_mm/__pycache__/BlockScaledMMLinearKernel.cpython-314.pyc b/patched/vllm/model_executor/kernels/linear/scaled_mm/__pycache__/BlockScaledMMLinearKernel.cpython-314.pyc
-new file mode 100644
-index 0000000..3990e66
-Binary files /dev/null and b/patched/vllm/model_executor/kernels/linear/scaled_mm/__pycache__/BlockScaledMMLinearKernel.cpython-314.pyc differ
-diff --git a/patched/vllm/model_executor/kernels/linear/scaled_mm/__pycache__/triton.cpython-314.pyc b/patched/vllm/model_executor/kernels/linear/scaled_mm/__pycache__/triton.cpython-314.pyc
-new file mode 100644
-index 0000000..b80224c
-Binary files /dev/null and b/patched/vllm/model_executor/kernels/linear/scaled_mm/__pycache__/triton.cpython-314.pyc differ
 diff --git a/base/vllm/model_executor/kernels/linear/scaled_mm/triton.py b/patched/vllm/model_executor/kernels/linear/scaled_mm/triton.py
 index 4fa4c25..c429b24 100644
 --- a/base/vllm/model_executor/kernels/linear/scaled_mm/triton.py
@@ -113,20 +93,8 @@ index 4fa4c25..c429b24 100644
  
  
  def _int8_scaled_mm_func(
-diff --git a/patched/vllm/model_executor/layers/__pycache__/utils.cpython-314.pyc b/patched/vllm/model_executor/layers/__pycache__/utils.cpython-314.pyc
-new file mode 100644
-index 0000000..a5445bd
-Binary files /dev/null and b/patched/vllm/model_executor/layers/__pycache__/utils.cpython-314.pyc differ
-diff --git a/patched/vllm/model_executor/layers/__pycache__/vocab_parallel_embedding.cpython-314.pyc b/patched/vllm/model_executor/layers/__pycache__/vocab_parallel_embedding.cpython-314.pyc
-new file mode 100644
-index 0000000..e10e1c3
-Binary files /dev/null and b/patched/vllm/model_executor/layers/__pycache__/vocab_parallel_embedding.cpython-314.pyc differ
-diff --git a/patched/vllm/model_executor/layers/fused_moe/experts/__pycache__/ocp_mx_emulation_moe.cpython-314.pyc b/patched/vllm/model_executor/layers/fused_moe/experts/__pycache__/ocp_mx_emulation_moe.cpython-314.pyc
-new file mode 100644
-index 0000000..6c86aef
-Binary files /dev/null and b/patched/vllm/model_executor/layers/fused_moe/experts/__pycache__/ocp_mx_emulation_moe.cpython-314.pyc differ
 diff --git a/base/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py b/patched/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py
-index a697ef8..46c271e 100644
+index a697ef8..6fa2b19 100644
 --- a/base/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py
 +++ b/patched/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py
 @@ -123,6 +123,9 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
@@ -139,10 +107,36 @@ index a697ef8..46c271e 100644
  
      @staticmethod
      def is_supported_config(
-diff --git a/patched/vllm/model_executor/layers/mamba/ops/__pycache__/causal_conv1d.cpython-314.pyc b/patched/vllm/model_executor/layers/mamba/ops/__pycache__/causal_conv1d.cpython-314.pyc
-new file mode 100644
-index 0000000..5db874c
-Binary files /dev/null and b/patched/vllm/model_executor/layers/mamba/ops/__pycache__/causal_conv1d.cpython-314.pyc differ
+@@ -255,6 +258,29 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
+         assert w2.dtype == torch.uint8
+ 
+         w1_scale, w2_scale = self.w1_scale_val, self.w2_scale_val
++        # --- radiance: native gfx1201 fused MXFP4 W4A16 MoE (no BF16 weight dequant) ---
++        if (
++            self.ocp_mx_scheme.startswith("w_mxfp4")  # type: ignore[union-attr]
++            and activation == MoEActivation.SILU
++            and expert_map is None
++            and self._lora_context is None
++            and self.quant_config.w1_bias is None
++            and self.quant_config.w2_bias is None
++        ):
++            import radiance_mxfp4_moe_dispatch as _radiance_moe
++
++            if _radiance_moe.maybe_apply_mxfp4_moe(
++                output=output,
++                hidden_states=hidden_states,
++                w1=w1,
++                w2=w2,
++                w1_scale=w1_scale,
++                w2_scale=w2_scale,
++                topk_weights=topk_weights,
++                topk_ids=topk_ids,
++                apply_router_weight_on_input=apply_router_weight_on_input,
++            ):
++                return
+         # Dequantizing every local expert writes the whole layer in bf16/fp16
+         # on each call. Dequantize only the batch's experts where possible.
+         routed = None
 diff --git a/base/vllm/model_executor/layers/mamba/ops/causal_conv1d.py b/patched/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
 index bec2b97..173792f 100644
 --- a/base/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
@@ -173,10 +167,6 @@ index bec2b97..173792f 100644
          num_stages=2,
          launch_pdl=current_platform.is_arch_support_pdl(),
      )
-diff --git a/patched/vllm/model_executor/layers/quantization/compressed_tensors/__pycache__/compressed_tensors.cpython-314.pyc b/patched/vllm/model_executor/layers/quantization/compressed_tensors/__pycache__/compressed_tensors.cpython-314.pyc
-new file mode 100644
-index 0000000..200af50
-Binary files /dev/null and b/patched/vllm/model_executor/layers/quantization/compressed_tensors/__pycache__/compressed_tensors.cpython-314.pyc differ
 diff --git a/base/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py b/patched/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
 index 6b18482..a4cd130 100644
 --- a/base/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
@@ -278,14 +268,6 @@ index 3cdd289..8b4ce6d 100644
          self.padding_size = padding_size
          self.org_vocab_size = org_num_embeddings or num_embeddings
          self.num_added_embeddings = num_embeddings - self.org_vocab_size
-diff --git a/patched/vllm/model_executor/model_loader/__pycache__/base_loader.cpython-314.pyc b/patched/vllm/model_executor/model_loader/__pycache__/base_loader.cpython-314.pyc
-new file mode 100644
-index 0000000..0401053
-Binary files /dev/null and b/patched/vllm/model_executor/model_loader/__pycache__/base_loader.cpython-314.pyc differ
-diff --git a/patched/vllm/model_executor/model_loader/__pycache__/default_loader.cpython-314.pyc b/patched/vllm/model_executor/model_loader/__pycache__/default_loader.cpython-314.pyc
-new file mode 100644
-index 0000000..597b84c
-Binary files /dev/null and b/patched/vllm/model_executor/model_loader/__pycache__/default_loader.cpython-314.pyc differ
 diff --git a/base/vllm/model_executor/model_loader/base_loader.py b/patched/vllm/model_executor/model_loader/base_loader.py
 index 17ed747..027dfbf 100644
 --- a/base/vllm/model_executor/model_loader/base_loader.py
@@ -327,10 +309,6 @@ index 762b588..ce9678f 100644
  
          self.counter_after_loading_weights = time.perf_counter()
          logger.info_once(
-diff --git a/patched/vllm/model_executor/models/__pycache__/config.cpython-314.pyc b/patched/vllm/model_executor/models/__pycache__/config.cpython-314.pyc
-new file mode 100644
-index 0000000..9564e90
-Binary files /dev/null and b/patched/vllm/model_executor/models/__pycache__/config.cpython-314.pyc differ
 diff --git a/base/vllm/model_executor/models/config.py b/patched/vllm/model_executor/models/config.py
 index ebcbbdf..3ad8788 100644
 --- a/base/vllm/model_executor/models/config.py
@@ -368,10 +346,133 @@ index ebcbbdf..3ad8788 100644
  
  
  class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
-diff --git a/patched/vllm/models/qwen4_exp/amd/__pycache__/model.cpython-314.pyc b/patched/vllm/models/qwen4_exp/amd/__pycache__/model.cpython-314.pyc
-new file mode 100644
-index 0000000..4ba62ec
-Binary files /dev/null and b/patched/vllm/models/qwen4_exp/amd/__pycache__/model.cpython-314.pyc differ
+diff --git a/base/vllm/models/qwen4_exp/amd/hyperconnection.py b/patched/vllm/models/qwen4_exp/amd/hyperconnection.py
+index a3dbee4..dd4e8bf 100644
+--- a/base/vllm/models/qwen4_exp/amd/hyperconnection.py
++++ b/patched/vllm/models/qwen4_exp/amd/hyperconnection.py
+@@ -127,6 +127,77 @@ direct_register_custom_op(
+ )
+ 
+ 
++# --- radiance: native gfx1201 BF16-WMMA fused HC combine_and_mix ---
++def _radiance_hc_combine_and_mix(
++    residual: torch.Tensor,
++    block_output: torch.Tensor,
++    injection: torch.Tensor,
++    norm_weight: torch.Tensor,
++    w_down: torch.Tensor,
++    w_up: torch.Tensor,
++    eps: float,
++    hc_count: int,
++    hc_lowrank: int,
++    n_inject: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    import radiance_qwen4_hc_dispatch as _rhc
++
++    res = _rhc.run_combine_and_mix(
++        residual,
++        block_output,
++        injection,
++        norm_weight,
++        w_down,
++        w_up,
++        eps,
++        hc_count,
++        hc_lowrank,
++        n_inject,
++    )
++    if res is not None:
++        return res
++    out, xn = _hc_combine_norm(
++        residual, block_output, injection, norm_weight, eps, hc_count
++    )
++    down = rocm_unquantized_gemm_impl(xn, w_down)
++    lowrank = _hc_silu(down[:, :hc_lowrank], hc_count)
++    gate = rocm_unquantized_gemm_impl(lowrank, w_up)
++    block_input = _hc_gate_mix(xn, gate, hc_count)
++    new_inj = (
++        down[:, hc_lowrank : hc_lowrank + n_inject].contiguous()
++        if n_inject > 0
++        else residual.new_empty((residual.shape[0], 0))
++    )
++    return out, block_input, new_inj
++
++
++def _radiance_hc_combine_and_mix_fake(
++    residual: torch.Tensor,
++    block_output: torch.Tensor,
++    injection: torch.Tensor,
++    norm_weight: torch.Tensor,
++    w_down: torch.Tensor,
++    w_up: torch.Tensor,
++    eps: float,
++    hc_count: int,
++    hc_lowrank: int,
++    n_inject: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    n, dim = residual.shape
++    return (
++        residual.new_empty(residual.shape),
++        residual.new_empty((n, dim // hc_count)),
++        residual.new_empty((n, n_inject)),
++    )
++
++
++direct_register_custom_op(
++    op_name="radiance_qwen4_hc_combine_and_mix",
++    op_func=_radiance_hc_combine_and_mix,
++    fake_impl=_radiance_hc_combine_and_mix_fake,
++)
++
++
+ def _hc_unfused_mix(
+     xn: torch.Tensor,
+     w_down: torch.Tensor,
+@@ -676,6 +747,44 @@ class GatedResidual(nn.Module):
+                 self.hc_two_stage_max_tokens,
+             )
+ 
++        # --- radiance: native gfx1201 BF16-WMMA fused HC combine_and_mix ---
++        if (
++            self.hc_lowrank == 256
++            and self.hc_count <= 4
++            and isinstance(self.input_mix_weight_up, ReplicatedLinear)
++            and (
++                isinstance(
++                    self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
++                )
++                if self.use_combine
++                else isinstance(self.input_mix_weight_down, ReplicatedLinear)
++            )
++        ):
++            w_down = (
++                self.input_mix_weight_down_block_inject.weight
++                if self.use_combine
++                else self.input_mix_weight_down.weight
++            )
++            hidden_states, block_input, injection = (
++                torch.ops.vllm.radiance_qwen4_hc_combine_and_mix(
++                    hidden_states,
++                    prev_block_output,
++                    prev_injection,
++                    self.hc_norm.weight,
++                    w_down,
++                    self.input_mix_weight_up.weight,
++                    self.config.rms_norm_eps,
++                    self.hc_count,
++                    self.hc_lowrank,
++                    self.n_inject,
++                )
++            )
++            return (
++                hidden_states,
++                block_input,
++                injection if self.use_combine else None,
++            )
++
+         hidden_states, xn = hc_combine_norm(
+             hidden_states,
+             prev_block_output,
 diff --git a/base/vllm/models/qwen4_exp/amd/model.py b/patched/vllm/models/qwen4_exp/amd/model.py
 index 87f607d..decb089 100644
 --- a/base/vllm/models/qwen4_exp/amd/model.py
@@ -568,10 +669,6 @@ index 87f607d..decb089 100644
      Qwen4ExpMixtureOfExperts,
      IsHybrid,
      SupportsReplaySSM,
-diff --git a/patched/vllm/models/qwen4_exp/common/__pycache__/qsa_indexer.cpython-314.pyc b/patched/vllm/models/qwen4_exp/common/__pycache__/qsa_indexer.cpython-314.pyc
-new file mode 100644
-index 0000000..6788fea
-Binary files /dev/null and b/patched/vllm/models/qwen4_exp/common/__pycache__/qsa_indexer.cpython-314.pyc differ
 diff --git a/base/vllm/models/qwen4_exp/common/qsa_indexer.py b/patched/vllm/models/qwen4_exp/common/qsa_indexer.py
 index 89308e9..34f4052 100644
 --- a/base/vllm/models/qwen4_exp/common/qsa_indexer.py
@@ -589,14 +686,6 @@ index 89308e9..34f4052 100644
          assert self.cache_config.block_size % capacity == 0, (
              f"QSA ring capacity {capacity} must divide the attention block "
              f"size {self.cache_config.block_size}"
-diff --git a/patched/vllm/parser/__pycache__/qwen3.cpython-314.pyc b/patched/vllm/parser/__pycache__/qwen3.cpython-314.pyc
-new file mode 100644
-index 0000000..441b3a6
-Binary files /dev/null and b/patched/vllm/parser/__pycache__/qwen3.cpython-314.pyc differ
-diff --git a/patched/vllm/parser/engine/__pycache__/parser_engine.cpython-314.pyc b/patched/vllm/parser/engine/__pycache__/parser_engine.cpython-314.pyc
-new file mode 100644
-index 0000000..8abb27d
-Binary files /dev/null and b/patched/vllm/parser/engine/__pycache__/parser_engine.cpython-314.pyc differ
 diff --git a/base/vllm/parser/engine/parser_engine.py b/patched/vllm/parser/engine/parser_engine.py
 index e293fe1..40a31ce 100644
 --- a/base/vllm/parser/engine/parser_engine.py
@@ -652,10 +741,6 @@ index da7cf20..7a55eb1 100644
          kwargs.setdefault(
              "parser_engine_config",
              qwen3_config(
-diff --git a/patched/vllm/platforms/__pycache__/rocm.cpython-314.pyc b/patched/vllm/platforms/__pycache__/rocm.cpython-314.pyc
-new file mode 100644
-index 0000000..5daa4fb
-Binary files /dev/null and b/patched/vllm/platforms/__pycache__/rocm.cpython-314.pyc differ
 diff --git a/base/vllm/platforms/rocm.py b/patched/vllm/platforms/rocm.py
 index 0eaecb5..9666865 100644
 --- a/base/vllm/platforms/rocm.py
@@ -671,14 +756,6 @@ index 0eaecb5..9666865 100644
      try:
          return _query_gcn_arch_from_amdsmi()
      except Exception as e:
-diff --git a/patched/vllm/third_party/flash_linear_attention/ops/__pycache__/chunk.cpython-314.pyc b/patched/vllm/third_party/flash_linear_attention/ops/__pycache__/chunk.cpython-314.pyc
-new file mode 100644
-index 0000000..c951e5e
-Binary files /dev/null and b/patched/vllm/third_party/flash_linear_attention/ops/__pycache__/chunk.cpython-314.pyc differ
-diff --git a/patched/vllm/third_party/flash_linear_attention/ops/__pycache__/solve_tril.cpython-314.pyc b/patched/vllm/third_party/flash_linear_attention/ops/__pycache__/solve_tril.cpython-314.pyc
-new file mode 100644
-index 0000000..984df12
-Binary files /dev/null and b/patched/vllm/third_party/flash_linear_attention/ops/__pycache__/solve_tril.cpython-314.pyc differ
 diff --git a/base/vllm/third_party/flash_linear_attention/ops/chunk.py b/patched/vllm/third_party/flash_linear_attention/ops/chunk.py
 index cc7d78e..8de988e 100644
 --- a/base/vllm/third_party/flash_linear_attention/ops/chunk.py
@@ -800,14 +877,6 @@ index b0dbaf7..286538f 100644
          input_precision=DOT_PRECISION,
      )
  
-diff --git a/patched/vllm/v1/core/sched/__pycache__/async_scheduler.cpython-314.pyc b/patched/vllm/v1/core/sched/__pycache__/async_scheduler.cpython-314.pyc
-new file mode 100644
-index 0000000..4058696
-Binary files /dev/null and b/patched/vllm/v1/core/sched/__pycache__/async_scheduler.cpython-314.pyc differ
-diff --git a/patched/vllm/v1/core/sched/__pycache__/scheduler.cpython-314.pyc b/patched/vllm/v1/core/sched/__pycache__/scheduler.cpython-314.pyc
-new file mode 100644
-index 0000000..071561f
-Binary files /dev/null and b/patched/vllm/v1/core/sched/__pycache__/scheduler.cpython-314.pyc differ
 diff --git a/base/vllm/v1/core/sched/async_scheduler.py b/patched/vllm/v1/core/sched/async_scheduler.py
 index 142c82e..657bd1b 100644
 --- a/base/vllm/v1/core/sched/async_scheduler.py
@@ -1013,10 +1082,6 @@ index 32f93ff..b82c00b 100644
 +
 +    Scheduler.schedule = _rt_schedule
 +    Scheduler.update_from_output = _rt_update
-diff --git a/patched/vllm/v1/engine/__pycache__/core.cpython-314.pyc b/patched/vllm/v1/engine/__pycache__/core.cpython-314.pyc
-new file mode 100644
-index 0000000..bb3aad4
-Binary files /dev/null and b/patched/vllm/v1/engine/__pycache__/core.cpython-314.pyc differ
 diff --git a/base/vllm/v1/engine/core.py b/patched/vllm/v1/engine/core.py
 index 04f19cc..f7d9767 100644
 --- a/base/vllm/v1/engine/core.py
@@ -1064,18 +1129,6 @@ index 04f19cc..f7d9767 100644
 +            self.step_fn = _swbq
 +
 +    EngineCore.__init__ = _rt_init
-diff --git a/patched/vllm/v1/worker/__pycache__/gpu_worker.cpython-314.pyc b/patched/vllm/v1/worker/__pycache__/gpu_worker.cpython-314.pyc
-new file mode 100644
-index 0000000..d4a32ad
-Binary files /dev/null and b/patched/vllm/v1/worker/__pycache__/gpu_worker.cpython-314.pyc differ
-diff --git a/patched/vllm/v1/worker/gpu/__pycache__/async_utils.cpython-314.pyc b/patched/vllm/v1/worker/gpu/__pycache__/async_utils.cpython-314.pyc
-new file mode 100644
-index 0000000..9a9459f
-Binary files /dev/null and b/patched/vllm/v1/worker/gpu/__pycache__/async_utils.cpython-314.pyc differ
-diff --git a/patched/vllm/v1/worker/gpu/__pycache__/model_runner.cpython-314.pyc b/patched/vllm/v1/worker/gpu/__pycache__/model_runner.cpython-314.pyc
-new file mode 100644
-index 0000000..2bfda30
-Binary files /dev/null and b/patched/vllm/v1/worker/gpu/__pycache__/model_runner.cpython-314.pyc differ
 diff --git a/base/vllm/v1/worker/gpu/async_utils.py b/patched/vllm/v1/worker/gpu/async_utils.py
 index 21c5a8c..4651f26 100644
 --- a/base/vllm/v1/worker/gpu/async_utils.py
@@ -1149,10 +1202,6 @@ index dde623a..bdb8296 100644
  
          if self.masked_token_ids is not None:
              logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
-diff --git a/patched/vllm/v1/worker/gpu/spec_decode/dflash/__pycache__/utils.cpython-314.pyc b/patched/vllm/v1/worker/gpu/spec_decode/dflash/__pycache__/utils.cpython-314.pyc
-new file mode 100644
-index 0000000..a70244c
-Binary files /dev/null and b/patched/vllm/v1/worker/gpu/spec_decode/dflash/__pycache__/utils.cpython-314.pyc differ
 diff --git a/base/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/patched/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
 index 87851ae..40d6b9c 100644
 --- a/base/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
