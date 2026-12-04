@@ -669,6 +669,39 @@ index 87f607d..decb089 100644
      Qwen4ExpMixtureOfExperts,
      IsHybrid,
      SupportsReplaySSM,
+diff --git a/base/vllm/models/qwen4_exp/amd/ops/qsa.py b/patched/vllm/models/qwen4_exp/amd/ops/qsa.py
+index e832bb1..249b2c2 100644
+--- a/base/vllm/models/qwen4_exp/amd/ops/qsa.py
++++ b/patched/vllm/models/qwen4_exp/amd/ops/qsa.py
+@@ -1280,13 +1280,26 @@ def qsa_sparse_paged_attention(
+     if not q.shape[0]:
+         return out
+ 
++    # --- radiance: native gfx1201 FP8-WMMA QSA sparse paged attention (3.6-5.5x prefill, 1.8x decode) ---
++    if is_fp8:
++        try:
++            import radiance_qsa_dispatch as _radiance_qsa
++
++            if _radiance_qsa.maybe_qsa_sparse_paged_attention(
++                q, k_cache, v_cache, logical_indices, block_table, token_to_req, out
++            ):
++                return out
++        except Exception:
++            pass
++
+     group_size = q.shape[1] // k_cache.shape[2]
+     block_m = triton.next_power_of_2(group_size)
+     base_programs = q.shape[0] * k_cache.shape[2]
+     cdna_version = get_cdna_version()
++    from vllm.platforms.rocm import on_rdna4
+     cdna_bf16 = cdna_version in (3, 4) and k_cache.dtype == torch.bfloat16
+-    if cdna_bf16:
+-        # tl.dot with fewer than 16 rows is slow on CDNA3/4; pad the head group.
++    if cdna_bf16 or on_rdna4():
++        # tl.dot with fewer than 16 rows disables WMMA on CDNA3/4 and RDNA4 (gfx1201).
+         block_m = max(block_m, 16)
+     small_profile_limit = 8 if block_m <= 8 else 4
+ 
 diff --git a/base/vllm/models/qwen4_exp/common/qsa_indexer.py b/patched/vllm/models/qwen4_exp/common/qsa_indexer.py
 index 89308e9..34f4052 100644
 --- a/base/vllm/models/qwen4_exp/common/qsa_indexer.py

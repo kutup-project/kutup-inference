@@ -24,12 +24,17 @@ if [ ! -f /build/radiance_qwen4_hc.so ] || [ /patches/radiance_qwen4_hc.hip -nt 
   ( cd /build && hipcc -O3 -w -std=c++17 -fPIC -shared --offload-arch=gfx1201 $(python3 -m pybind11 --includes) \
       /patches/radiance_qwen4_hc.hip -o /build/radiance_qwen4_hc.so.tmp && mv radiance_qwen4_hc.so.tmp radiance_qwen4_hc.so )
 fi
+if [ ! -f /build/radiance_qsa.so ] || [ /patches/radiance_qsa.hip -nt /build/radiance_qsa.so ]; then
+  echo "[radiance-qwen4] building radiance_qsa.so (gfx1201)"
+  ( cd /build && hipcc -O3 -w -std=c++17 -fPIC -shared --offload-arch=gfx1201 $(python3 -m pybind11 --includes) \
+      /patches/radiance_qsa.hip -o /build/radiance_qsa.so.tmp && mv radiance_qsa.so.tmp radiance_qsa.so )
+fi
 if [ ! -f /build/r4d.so ]; then
   echo "[radiance-qwen4] building r4d.so from /r4d-src (gfx1201)"
   rm -rf /build/r4d-src && cp -r /r4d-src /build/r4d-src
   ( cd /build/r4d-src && rm -f ./*.o r4d.so && GFX_ARCH=gfx1201 OUT=/build/r4d.so.tmp ./build.sh && mv /build/r4d.so.tmp /build/r4d.so )
 fi
-cp /build/radiance_mxfp4_fp8.so /build/radiance_mxfp4_moe.so /build/radiance_qwen4_hc.so /build/r4d.so "$SP"/
+cp /build/radiance_mxfp4_fp8.so /build/radiance_mxfp4_moe.so /build/radiance_qwen4_hc.so /build/radiance_qsa.so /build/r4d.so "$SP"/
 
 # Install gfx1201-enabled vLLM C++/HIP extensions (qwen4 image omits gfx1201 fatbin)
 for so in _C.abi3.so _C_stable_libtorch.abi3.so _moe_C_stable_libtorch.abi3.so _rocm_C.abi3.so; do
