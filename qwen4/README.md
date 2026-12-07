@@ -77,6 +77,15 @@ Validation: `functest.py` **`ALL PASS`** (tools, vision, JSON schema, reasoning,
 | **118K** (`120,221` tok) | **`9.35s`** (`12,855 tok/s`) | **`0.20s`** (`610K tok/s`) | **`14.19–14.29 ms/step`** | **PASS** |
 | **208K** (`208,484` tok) | **`14.76s`** (`~12.5K tok/s` uncached) | **`0.14s`** (`1.44M tok/s`) | **`14.42–14.54 ms/step`** | **PASS** |
 
+### Multi-Request Concurrency (2× R9700, `FP8Attn-FP8PLE` + `Dflash2-FP8`, 256 out tok/req)
+
+| Concurrent Requests | Aggregate tok/s | Mean per-stream tok/s | Mean TTFT |
+|---:|---:|---:|---:|
+| **1** | **199.7** | **199.7** | **74 ms** |
+| **2** | **261.3** | **160.5** | **95 ms** |
+| **4** | **282.6** | **100.3** | **94 ms** |
+| **8** | **563.8** | **92.0** | **116 ms** |
+
 ## Single-Card (TP=1) + FP8 PLE (`~19 GiB` Host RAM, 200K Context)
 
 Qwen4's CPU-offloaded PLE n-gram table (`128` shards) takes ~40 GB of host RAM in BF16. To run on a **single R9700 (32 GB VRAM)** and **≤34 GB host RAM** (e.g. a 48 GB host) with 200K context and image input enabled:
@@ -96,18 +105,20 @@ Qwen4's CPU-offloaded PLE n-gram table (`128` shards) takes ~40 GB of host RAM i
    ```
    Key TP=1 defaults: `MAXLEN=204800`, `MAXSEQS=1`, `CHUNK=2048`, `GPU_UTIL=0.95`, `KV_MEM_GIB=3.1` (bypasses ROCm's 3 GiB `KV_CACHE_MARGIN_FLOOR_BYTES` floor), `VIDEO=0`, `IMG_MAX_PIXELS=4194304`, `--memory=34g`.
 
-### Verified Results (1× Radeon AI PRO R9700, TP=1, FP8 PLE, 200K ctx, Images On)
+### Verified Results (1× Radeon AI PRO R9700, TP=1, `FP8Attn-FP8PLE` + `Dflash2-FP8`, 200K ctx, Images On)
 
-Memory: **23.27 GiB** weights (target + DFlash2) + **3.1 GiB** KV (**215,578 tokens**) + **0.67 GiB** HIP graphs; **~19 GiB** pinned host RAM.
+Memory: **21.76 GiB** weights (target + DFlash2-FP8) + **3.1 GiB** KV (**249,029 tokens**, `1,216`-tok blocks) + **0.59 GiB** HIP graphs; **~25.4 GiB** total container RAM (under 34 GB cap). Prefill (34.4K prompt): **`8,484 tok/s`** cold (`4.06s`), **`0.11s`** cached (`328K tok/s`). `functest.py` **`ALL PASS`**.
 
 | Category | T=0 tok/s | T=0 AL | T=1.0 tok/s | T=1.0 AL |
 |---|---:|---:|---:|---:|
-| **Math** | **270.4** | **6.21** | **229.8** | **5.30** |
-| **Code** | **174.7** | **3.59** | **152.2** | **3.41** |
-| **Agent** | **127.6** | **2.72** | **116.0** | **2.57** |
-| **Chat** | **117.2** | **2.48** | **107.1** | **2.36** |
-| **Turkish** | **108.8** | **2.29** | **100.6** | **2.22** |
-| **Overall mean** | **142.3** | **3.46** | **128.7** | **3.17** |
+| **Math** | **317.5** | **5.53** | **297.1** | **5.42** |
+| **Code** | **232.3** | **3.90** | **202.5** | **3.62** |
+| **Agent** | **164.4** | **2.75** | **144.3** | **2.53** |
+| **Chat** | **145.4** | **2.42** | **127.5** | **2.23** |
+| **Turkish** | **130.5** | **2.15** | **117.5** | **2.04** |
+| **Overall mean** | **177.7** | **3.35** | **158.5** | **3.17** |
+
+*(BF16-Attn + BF16-DFlash2 + FP32 SSM baseline from PR #1: `142.3 tok/s` T=0 / `128.7 tok/s` T=1, `215,578` KV tokens.)*
 
 ## Reproduction Tools (`qwen4/tools/`)
 
