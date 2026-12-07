@@ -12,7 +12,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 NAME=${NAME:-radiance-qwen4}
-MODEL=${MODEL:-Qwen4-35B-A3B-Quark-MXFP4-PLEfp8}
+MODEL=${MODEL:-Qwen4-35B-A3B-Quark-MXFP4-FP8Attn-FP8PLE}
 GPUS=${GPUS:-0}
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8080}
@@ -45,7 +45,7 @@ EXTRA="${EXTRA:-}"
   EXTRA="$EXTRA --mm-processor-kwargs={\"size\":{\"longest_edge\":$IMG_MAX_PIXELS,\"shortest_edge\":65536}}"
 
 if [ -z "${SPEC+x}" ]; then
-  DRAFTER=${DRAFTER-Qwen4-35B-A3B-Dflash2}
+  DRAFTER=${DRAFTER-Qwen4-35B-A3B-Dflash2-FP8}
   if [ -n "$DRAFTER" ]; then
     SPEC='{"method":"dflash","model":"/models/'"$DRAFTER"'","num_speculative_tokens":7,"kv_cache_dtype":"'"$DRAFT_KV"'","attention_backend":"TRITON_ATTN","draft_sample_method":"greedy"}'
   else
