@@ -77,8 +77,41 @@ Validation: `functest.py` **`ALL PASS`** (tools, vision, JSON schema, reasoning,
 | **118K** (`120,221` tok) | **`9.35s`** (`12,855 tok/s`) | **`0.20s`** (`610K tok/s`) | **`14.19–14.29 ms/step`** | **PASS** |
 | **208K** (`208,484` tok) | **`14.76s`** (`~12.5K tok/s` uncached) | **`0.14s`** (`1.44M tok/s`) | **`14.42–14.54 ms/step`** | **PASS** |
 
+## Single-Card (TP=1) + FP8 PLE (`~19 GiB` Host RAM, 200K Context)
+
+Qwen4's CPU-offloaded PLE n-gram table (`128` shards) takes ~40 GB of host RAM in BF16. To run on a **single R9700 (32 GB VRAM)** and **≤34 GB host RAM** (e.g. a 48 GB host) with 200K context and image input enabled:
+
+1. **Quantize the PLE table to FP8 (`float8_e4m3fn`, single global scale)** using `ple_to_fp8.py` (reflink-copies untouched shards, ~65 GB → 43 GB on disk, ~40 GB → ~19 GiB in host RAM):
+   ```bash
+   python3 ple_to_fp8.py /path/to/Qwen4-35B-A3B-Quark-MXFP4 /path/to/Qwen4-35B-A3B-Quark-MXFP4-PLEfp8
+   ```
+   `radiance.env` sets `PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:1024` so PyTorch pins the exact ~19 GiB instead of rounding up to 32 GiB.
+2. *(Optional)* Extract the 4 `gfx1201` vLLM `_C*.so` files from `vllm/vllm-openai-rocm:<TAG>` without pulling the full nightly Docker image:
+   ```bash
+   ./fetch_so.sh nightly ~/.cache/radiance-qwen4/gfx1201-so
+   ```
+3. **Launch on 1× R9700 (`TP=1`)** with `./serve-tp1.sh`:
+   ```bash
+   MODELS=/path/to/models WAIT=1 ./serve-tp1.sh
+   ```
+   Key TP=1 defaults: `MAXLEN=204800`, `MAXSEQS=1`, `CHUNK=2048`, `GPU_UTIL=0.95`, `KV_MEM_GIB=3.1` (bypasses ROCm's 3 GiB `KV_CACHE_MARGIN_FLOOR_BYTES` floor), `VIDEO=0`, `IMG_MAX_PIXELS=4194304`, `--memory=34g`.
+
+### Verified Results (1× Radeon AI PRO R9700, TP=1, FP8 PLE, 200K ctx, Images On)
+
+Memory: **23.27 GiB** weights (target + DFlash2) + **3.1 GiB** KV (**215,578 tokens**) + **0.67 GiB** HIP graphs; **~19 GiB** pinned host RAM.
+
+| Category | T=0 tok/s | T=0 AL | T=1.0 tok/s | T=1.0 AL |
+|---|---:|---:|---:|---:|
+| **Math** | **270.4** | **6.21** | **229.8** | **5.30** |
+| **Code** | **174.7** | **3.59** | **152.2** | **3.41** |
+| **Agent** | **127.6** | **2.72** | **116.0** | **2.57** |
+| **Chat** | **117.2** | **2.48** | **107.1** | **2.36** |
+| **Turkish** | **108.8** | **2.29** | **100.6** | **2.22** |
+| **Overall mean** | **142.3** | **3.46** | **128.7** | **3.17** |
+
 ## Reproduction Tools (`qwen4/tools/`)
 
 - `calibrate_qsa_kv.py` / `calibrate_qsa_kv_ext.py` — calibrates post-RoPE FP8 `k_scale`/`v_scale` across all 10 QSA layers.
 - `quantize_qwen4_fp8_attn.py` — builds `Qwen4-35B-A3B-Quark-MXFP4-FP8Attn` (hardlinks unchanged shards).
 - `quantize_dflash2_fp8.py` — builds `Qwen4-35B-A3B-Dflash2-FP8`.
+- `../ple_to_fp8.py` — quantizes the 128 CPU-offloaded BF16 PLE n-gram shards to FP8 (`~65 GB → 43 GB`).
