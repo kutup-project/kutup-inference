@@ -8,13 +8,14 @@
 #   GPUS=0 ./serve.sh                       Single-card (TP=1)
 #   PREPARE_ONLY=1 DETACH=0 ./serve.sh      Build kernels + apply & verify overlay, no GPU
 #   DRY_RUN=1 ./serve.sh                    Print docker command without running
+#   MODELS=/path ./serve.sh                 Checkpoint directory (default ~/models, as setup-mxfp4.sh)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(dirname "$HERE")
 die() { echo "qwen4/serve.sh: $*" >&2; exit 1; }
 
 IMAGE=${IMAGE:-$(awk '{print $NF; exit}' "$HERE/BASE")}
 NIGHTLY_SO_IMAGE=${NIGHTLY_SO_IMAGE:-vllm/vllm-openai-rocm:nightly}
-MODELS=${MODELS:-$HOME/_e/inference/models}
+MODELS=${MODELS:-$HOME/models}
 MODEL=${MODEL:-Qwen4-35B-A3B-Quark-MXFP4}
 DRAFTER=${DRAFTER-Qwen4-35B-A3B-Dflash2}
 SERVED_NAMES=${SERVED_NAMES:-Qwen4-35B-A3B}
@@ -24,6 +25,7 @@ MAXLEN=${MAXLEN:-262144}; MAXSEQS=${MAXSEQS:-8}; CHUNK=${CHUNK:-8192}; GPU_UTIL=
 STATE=${STATE:-$HOME/.cache/radiance-qwen4}
 R4D_SRC=${R4D_SRC:-$HOME/.cache/radiance-libr4d/b9e42ab-rx9}
 GFX1201_SO=${GFX1201_SO:-$STATE/gfx1201-so}
+GFX1201_SO_FROM=${GFX1201_SO_FROM:-}   # optional: a directory that already holds the gfx1201 _C*.so files
 
 [ -d "$MODELS/$MODEL" ] || die "target not found: $MODELS/$MODEL"
 if [ -z "${SPEC+x}" ]; then
@@ -50,9 +52,9 @@ fi
 
 # Extract gfx1201-enabled vLLM _C*.so from vllm-openai-rocm:nightly once if missing
 if [ ! -f "$GFX1201_SO/_C.abi3.so" ]; then
-  if [ -f "$HOME/_e/inference/qwen4-gfx1201-so/_C.abi3.so" ]; then
+  if [ -n "$GFX1201_SO_FROM" ] && [ -f "$GFX1201_SO_FROM/_C.abi3.so" ]; then
     mkdir -p "$GFX1201_SO"
-    cp "$HOME/_e/inference/qwen4-gfx1201-so"/*.so "$GFX1201_SO/"
+    cp "$GFX1201_SO_FROM"/*.so "$GFX1201_SO/"
   else
     echo "[radiance-qwen4] extracting gfx1201 _C*.so from $NIGHTLY_SO_IMAGE into $GFX1201_SO" >&2
     mkdir -p "$GFX1201_SO"
