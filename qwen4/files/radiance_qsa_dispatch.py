@@ -67,6 +67,8 @@ def maybe_qsa_sparse_paged_attention(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: torch.Tensor,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> bool:
     """Run native gfx1201 exact BF16-WMMA QSA sparse paged attention if eligible; else return False."""
     global _LOGGED
@@ -139,6 +141,8 @@ def maybe_qsa_sparse_paged_attention(
         num_rows, num_q_heads, num_kv_heads, num_blocks, int(block_table.shape[0]),
         topk, page_size, int(block_table.shape[1]), num_splits,
         torch.cuda.current_stream().cuda_stream,
+        float(k_scale),
+        float(v_scale),
     )
     return True
 

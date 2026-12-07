@@ -71,6 +71,40 @@ index a41ca27..ae74112 100644
  
          if self.apply_input_quant:
              q_input, input_scale = self.quant_fp8(
+diff --git a/base/vllm/model_executor/kernels/linear/scaled_mm/pytorch.py b/patched/vllm/model_executor/kernels/linear/scaled_mm/pytorch.py
+index a92e349..574abd7 100644
+--- a/base/vllm/model_executor/kernels/linear/scaled_mm/pytorch.py
++++ b/patched/vllm/model_executor/kernels/linear/scaled_mm/pytorch.py
+@@ -160,6 +160,29 @@ class RowWiseTorchFP8ScaledMMLinearKernel(TorchFP8ScaledMMLinearKernel):
+ 
+         return True, None
+ 
++    def apply_weights(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        # --- radiance: native gfx1201 small-M FP8 W8A16 decode GEMM (M<=64) ---
++        if isinstance(x, torch.Tensor) and x.dtype == torch.bfloat16:
++            maybe_out_dtype = self.config.out_dtype
++            out_dtype = x.dtype if maybe_out_dtype is None else maybe_out_dtype
++            if out_dtype == torch.bfloat16:
++                try:
++                    import radiance_fp8_dispatch as _radiance_fp8
++                except Exception:
++                    _radiance_fp8 = None
++                if _radiance_fp8 is not None and _radiance_fp8.ENABLED:
++                    w, w_s, _, _ = self._get_layer_params(layer)
++                    x_2d = x.view(-1, x.shape[-1])
++                    res = _radiance_fp8.run_fp8_rowwise_linear(x_2d, w, w_s, bias)
++                    if res is not None:
++                        return res.view(*x.shape[:-1], w.shape[1])
++        return super().apply_weights(layer, x, bias)
++
+     def apply_scaled_mm(
+         self,
+         *,
 diff --git a/base/vllm/model_executor/kernels/linear/scaled_mm/triton.py b/patched/vllm/model_executor/kernels/linear/scaled_mm/triton.py
 index 4fa4c25..c429b24 100644
 --- a/base/vllm/model_executor/kernels/linear/scaled_mm/triton.py
@@ -683,7 +717,7 @@ index 87f607d..decb089 100644
      IsHybrid,
      SupportsReplaySSM,
 diff --git a/base/vllm/models/qwen4_exp/amd/ops/qsa.py b/patched/vllm/models/qwen4_exp/amd/ops/qsa.py
-index e832bb1..f21461b 100644
+index e832bb1..cef32ee 100644
 --- a/base/vllm/models/qwen4_exp/amd/ops/qsa.py
 +++ b/patched/vllm/models/qwen4_exp/amd/ops/qsa.py
 @@ -1136,7 +1136,26 @@ def qsa_select_paged_tokens(
@@ -714,7 +748,16 @@ index e832bb1..f21461b 100644
              from aiter.ops.qsa import qsa_paged_mqa_logits
  
              # Same scores and visible counts; MFMA kernels that read a request's
-@@ -1280,13 +1299,26 @@ def qsa_sparse_paged_attention(
+@@ -1239,6 +1258,8 @@ def qsa_sparse_paged_attention(
+     block_table: torch.Tensor,
+     token_to_req: torch.Tensor,
+     out: torch.Tensor | None = None,
++    k_scale: float = 1.0,
++    v_scale: float = 1.0,
+ ) -> torch.Tensor:
+     """Run sparse GQA directly over paged bf16 or fp8 K/V caches."""
+     if not q.is_cuda or not HAS_TRITON:
+@@ -1280,13 +1301,34 @@ def qsa_sparse_paged_attention(
      if not q.shape[0]:
          return out
  
@@ -724,7 +767,15 @@ index e832bb1..f21461b 100644
 +            import radiance_qsa_dispatch as _radiance_qsa
 +
 +            if _radiance_qsa.maybe_qsa_sparse_paged_attention(
-+                q, k_cache, v_cache, logical_indices, block_table, token_to_req, out
++                q,
++                k_cache,
++                v_cache,
++                logical_indices,
++                block_table,
++                token_to_req,
++                out,
++                k_scale=k_scale,
++                v_scale=v_scale,
 +            ):
 +                return out
 +        except Exception:
@@ -743,6 +794,77 @@ index e832bb1..f21461b 100644
          block_m = max(block_m, 16)
      small_profile_limit = 8 if block_m <= 8 else 4
  
+diff --git a/base/vllm/models/qwen4_exp/amd/qsa.py b/patched/vllm/models/qwen4_exp/amd/qsa.py
+index a9525a2..fbed38d 100644
+--- a/base/vllm/models/qwen4_exp/amd/qsa.py
++++ b/patched/vllm/models/qwen4_exp/amd/qsa.py
+@@ -395,21 +395,33 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+             value_cache = value_cache.view(fp8_dtype)
+         if query.dtype != torch.bfloat16:
+             raise NotImplementedError("Qwen4Exp QSA requires BF16 queries")
+-        if key_cache.dtype != torch.bfloat16 and (
+-            layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0
+-        ):
+-            raise NotImplementedError(
+-                "Qwen4Exp QSA with an FP8 KV cache requires unit scales on "
+-                "the AMD path (the NVIDIA port's host-side dequant fold is "
+-                "not yet ported here). Use bf16 KV caches or unit scales."
+-            )
++        has_nonunit_kv_scale = (
++            key_cache.dtype != torch.bfloat16
++            and (layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0)
++        )
++        if has_nonunit_kv_scale:
++            # --- radiance: native gfx1201 QSA supports calibrated FP8 k_scale / v_scale ---
++            _radiance_qsa_ok = False
++            try:
++                import radiance_qsa_dispatch as _radiance_qsa
++
++                _radiance_qsa_ok = bool(_radiance_qsa.ENABLED)
++            except Exception:
++                pass
++            if not _radiance_qsa_ok:
++                raise NotImplementedError(
++                    "Qwen4Exp QSA with an FP8 KV cache requires unit scales on "
++                    "the AMD path (the NVIDIA port's host-side dequant fold is "
++                    "not yet ported here). Use bf16 KV caches or unit scales."
++                )
+ 
+         from .ops.qsa import qsa_sparse_paged_attention
+ 
+         num_row_tokens = num_tokens
+         self._warm_flydsl_prefill(query, kv_cache, logical_indices)
+         flydsl_prefill = (
+-            indexer_metadata is not None
++            not has_nonunit_kv_scale
++            and indexer_metadata is not None
+             and indexer_metadata.num_prefill_tokens > 0
+             and _akr_prefill_serves(
+                 query[indexer_metadata.num_decode_tokens : num_tokens],
+@@ -420,8 +432,12 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+         if flydsl_prefill:
+             assert indexer_metadata is not None
+             num_row_tokens = indexer_metadata.num_decode_tokens
+-        if num_row_tokens and _akr_decode_serves(
+-            query[:num_row_tokens], kv_cache, logical_indices[:num_row_tokens]
++        if (
++            not has_nonunit_kv_scale
++            and num_row_tokens
++            and _akr_decode_serves(
++                query[:num_row_tokens], kv_cache, logical_indices[:num_row_tokens]
++            )
+         ):
+             from amd_kernels.attention import qsa_sparse_decode_paged
+ 
+@@ -443,6 +459,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+                 attn_metadata.block_table,
+                 token_to_req[:num_row_tokens],
+                 output[:num_row_tokens],
++                k_scale=layer._k_scale_float,
++                v_scale=layer._v_scale_float,
+             )
+         if flydsl_prefill:
+             assert indexer_metadata is not None
 diff --git a/base/vllm/models/qwen4_exp/common/qsa_indexer.py b/patched/vllm/models/qwen4_exp/common/qsa_indexer.py
 index 89308e9..34f4052 100644
 --- a/base/vllm/models/qwen4_exp/common/qsa_indexer.py

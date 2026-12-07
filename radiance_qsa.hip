@@ -97,7 +97,8 @@ __global__ __launch_bounds__(128) void qsa_sparse_bf16_wmma_kernel(
     int64_t stride_idx_row, int64_t stride_tbl_req,
     int64_t stride_out_row, int64_t stride_out_head,
     int num_rows, int num_q_heads, int num_blocks, int num_reqs,
-    int topk, int page_size, int page_table_width, int num_splits) {
+    int topk, int page_size, int page_table_width, int num_splits,
+    float softmax_scale_log2, float v_scale) {
   constexpr int D = 256;
   constexpr int BN = 64;
   constexpr int QSTR = D + 8;    // 264 bf16 = 528 B
@@ -198,7 +199,7 @@ __global__ __launch_bounds__(128) void qsa_sparse_bf16_wmma_kernel(
     o_acc[j] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   }
 
-  constexpr float SOFTMAX_SCALE_LOG2 = 0.0625f * 1.4426950408889634f; // 1/sqrt(256) * log2(e)
+  const float SOFTMAX_SCALE_LOG2 = softmax_scale_log2;
   const int r_grp = tid >> 4;          // 0..7
   const int d_off = (tid & 15) * 16;   // 0, 16, ..., 240
 
@@ -340,7 +341,7 @@ __global__ __launch_bounds__(128) void qsa_sparse_bf16_wmma_kernel(
     const int m = m_half + e;
     if (m < GROUP_SIZE) {
       const float norm = sNorm[m];
-      const float inv_norm = (norm > 0.0f) ? (1.0f / fmaxf(norm, 1.0e-20f)) : 0.0f;
+      const float inv_norm = (norm > 0.0f) ? (v_scale / fmaxf(norm, 1.0e-20f)) : 0.0f;
       if constexpr (!WRITE_PARTIAL) {
         uint16_t *out_p = output + (int64_t)row * stride_out_row
                         + (int64_t)(first_head + m) * stride_out_head;
@@ -407,12 +408,13 @@ static void launch_qsa_sparse_fp8(
     int64_t stride_out_row, int64_t stride_out_head,
     int num_rows, int num_q_heads, int num_kv_heads, int num_blocks, int num_reqs,
     int topk, int page_size, int page_table_width, int num_splits,
-    uintptr_t stream_ptr) {
+    uintptr_t stream_ptr, float k_scale = 1.0f, float v_scale = 1.0f) {
   if (num_rows <= 0) return;
   const int group_size = num_q_heads / num_kv_heads;
   if (group_size != 8 && group_size != 16) {
     throw std::invalid_argument("radiance_qsa: only group_size 8 or 16 supported");
   }
+  const float softmax_scale_log2 = 0.0625f * k_scale * 1.4426950408889634f; // (1/sqrt(256)) * k_scale * log2(e)
   hipStream_t stream = reinterpret_cast<hipStream_t>(stream_ptr);
   const auto *q   = reinterpret_cast<const uint16_t *>(q_ptr);
   const auto *k   = reinterpret_cast<const uint8_t *>(k_ptr);
@@ -432,14 +434,16 @@ static void launch_qsa_sparse_fp8(
           stride_q_row, stride_q_head, stride_k_block, stride_k_tok, stride_k_head,
           stride_v_block, stride_v_tok, stride_v_head, stride_idx_row, stride_tbl_req,
           stride_out_row, stride_out_head,
-          num_rows, num_q_heads, num_blocks, num_reqs, topk, page_size, page_table_width, 1);
+          num_rows, num_q_heads, num_blocks, num_reqs, topk, page_size, page_table_width, 1,
+          softmax_scale_log2, v_scale);
     } else {
       hipLaunchKernelGGL((qsa_sparse_bf16_wmma_kernel<16, false>), grid, dim3(128), 0, stream,
           q, k, v, idx, tbl, t2r, po, pl, out,
           stride_q_row, stride_q_head, stride_k_block, stride_k_tok, stride_k_head,
           stride_v_block, stride_v_tok, stride_v_head, stride_idx_row, stride_tbl_req,
           stride_out_row, stride_out_head,
-          num_rows, num_q_heads, num_blocks, num_reqs, topk, page_size, page_table_width, 1);
+          num_rows, num_q_heads, num_blocks, num_reqs, topk, page_size, page_table_width, 1,
+          softmax_scale_log2, v_scale);
     }
   } else {
     if (group_size == 8) {
@@ -448,14 +452,16 @@ static void launch_qsa_sparse_fp8(
           stride_q_row, stride_q_head, stride_k_block, stride_k_tok, stride_k_head,
           stride_v_block, stride_v_tok, stride_v_head, stride_idx_row, stride_tbl_req,
           stride_out_row, stride_out_head,
-          num_rows, num_q_heads, num_blocks, num_reqs, topk, page_size, page_table_width, num_splits);
+          num_rows, num_q_heads, num_blocks, num_reqs, topk, page_size, page_table_width, num_splits,
+          softmax_scale_log2, v_scale);
     } else {
       hipLaunchKernelGGL((qsa_sparse_bf16_wmma_kernel<16, true>), grid, dim3(128), 0, stream,
           q, k, v, idx, tbl, t2r, po, pl, out,
           stride_q_row, stride_q_head, stride_k_block, stride_k_tok, stride_k_head,
           stride_v_block, stride_v_tok, stride_v_head, stride_idx_row, stride_tbl_req,
           stride_out_row, stride_out_head,
-          num_rows, num_q_heads, num_blocks, num_reqs, topk, page_size, page_table_width, num_splits);
+          num_rows, num_q_heads, num_blocks, num_reqs, topk, page_size, page_table_width, num_splits,
+          softmax_scale_log2, v_scale);
     }
     hipLaunchKernelGGL(qsa_merge_splitk_hip_kernel, dim3(num_rows, num_q_heads), dim3(256), 0, stream,
         po, pl, out, stride_out_row, stride_out_head, num_rows, num_q_heads, num_splits);
@@ -1023,7 +1029,19 @@ static void launch_qsa_mqa_logits_fp8(
 PYBIND11_MODULE(radiance_qsa, m) {
   m.doc() = "Radiance gfx1201 native exact BF16-WMMA QSA sparse attention + FP8-WMMA QSA indexer";
   m.def("launch_qsa_sparse_fp8", &launch_qsa_sparse_fp8,
-        "Native gfx1201 exact BF16-WMMA QSA sparse paged attention over FP8 KV cache");
+        "Native gfx1201 exact BF16-WMMA QSA sparse paged attention over FP8 KV cache",
+        py::arg("q_ptr"), py::arg("k_ptr"), py::arg("v_ptr"),
+        py::arg("idx_ptr"), py::arg("tbl_ptr"), py::arg("t2r_ptr"),
+        py::arg("po_ptr"), py::arg("pl_ptr"), py::arg("out_ptr"),
+        py::arg("stride_q_row"), py::arg("stride_q_head"),
+        py::arg("stride_k_block"), py::arg("stride_k_tok"), py::arg("stride_k_head"),
+        py::arg("stride_v_block"), py::arg("stride_v_tok"), py::arg("stride_v_head"),
+        py::arg("stride_idx_row"), py::arg("stride_tbl_req"),
+        py::arg("stride_out_row"), py::arg("stride_out_head"),
+        py::arg("num_rows"), py::arg("num_q_heads"), py::arg("num_kv_heads"),
+        py::arg("num_blocks"), py::arg("num_reqs"),
+        py::arg("topk"), py::arg("page_size"), py::arg("page_table_width"), py::arg("num_splits"),
+        py::arg("stream_ptr"), py::arg("k_scale") = 1.0f, py::arg("v_scale") = 1.0f);
   m.def("launch_qsa_mqa_logits_fp8", &launch_qsa_mqa_logits_fp8,
         "Native gfx1201 FP8-WMMA QSA indexer MQA paged logits scorer");
 }

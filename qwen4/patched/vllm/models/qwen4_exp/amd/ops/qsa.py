@@ -1258,6 +1258,8 @@ def qsa_sparse_paged_attention(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: torch.Tensor | None = None,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged bf16 or fp8 K/V caches."""
     if not q.is_cuda or not HAS_TRITON:
@@ -1305,7 +1307,15 @@ def qsa_sparse_paged_attention(
             import radiance_qsa_dispatch as _radiance_qsa
 
             if _radiance_qsa.maybe_qsa_sparse_paged_attention(
-                q, k_cache, v_cache, logical_indices, block_table, token_to_req, out
+                q,
+                k_cache,
+                v_cache,
+                logical_indices,
+                block_table,
+                token_to_req,
+                out,
+                k_scale=k_scale,
+                v_scale=v_scale,
             ):
                 return out
         except Exception:
