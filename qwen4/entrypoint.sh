@@ -61,6 +61,8 @@ python3 /overlay/verify_overlay.py
 if [ "${PREPARE_ONLY:-0}" = 1 ]; then echo "[radiance-qwen4] prepared, no serve"; exit 0; fi
 
 ARGS=()
+[ -n "${MAMBA_SSM_DTYPE:-}" ] && ARGS+=(--mamba-cache-dtype bfloat16 --mamba-ssm-cache-dtype "$MAMBA_SSM_DTYPE")
+[ -n "${KV_MEM:-}" ] && ARGS+=(--kv-cache-memory-bytes "$KV_MEM")
 [ -n "${SPEC:-}" ] && ARGS+=(--speculative-config "$SPEC")
 [ "${TOOLS:-1}" = 1 ] && ARGS+=(--enable-auto-tool-choice --tool-call-parser qwen4)
 # shellcheck disable=SC2086

@@ -34,7 +34,9 @@ Built automatically once per image into `~/.cache/radiance-qwen4/<key>/build`:
 ## Serve
 
 ```bash
-./serve.sh                                                      # Recommended: FP8Attn + Dflash2-FP8 (K=7), TP=2, port 8080
+./serve.sh                                                      # Recommended: FP8Attn + Dflash2-FP8 (K=7), FP16 GDN SSM, TP=2, port 8080
+KV_MEM=15500000000 CHUNK=4096 ./serve.sh                        # Max KV pool on 2x32 GB R9700 (2.34M tokens, 8.94x @ 262K, 1216-tok blocks)
+MAMBA_SSM_DTYPE=float32 ./serve.sh                              # Revert GDN SSM state to FP32 (2240-tok blocks)
 MODEL=Qwen4-35B-A3B-Quark-MXFP4 DRAFTER=Qwen4-35B-A3B-Dflash2 ./serve.sh  # BF16-Attn + BF16 DFlash2
 DRAFTER=mtp ./serve.sh                                          # Native Qwen4 MTP-3 instead of DFlash2
 DRAFTER= ./serve.sh                                             # No speculative decoding
@@ -53,7 +55,7 @@ Validation: `functest.py` **`ALL PASS`** (tools, vision, JSON schema, reasoning,
 | Official vLLM `qwen4` (stock, `PYNCCL`, FLA GDN, emulation MoE) | MTP-3 (`K=3`) | 1.57M | ~37.9 ms | 67.5 *(2.56)* | — |
 | `qwen4/` + `r4d` + `mxfp4_moe` + `qwen4_hc` (BF16-Attn) | BF16 DFlash2 (`K=7`) | 1.27M | ~15.7 ms | 190.2 *(3.49)* | 160.9 *(3.08)* |
 | `qwen4/` + `radiance_qsa` (attn + indexer) + prefill HC (BF16-Attn) | BF16 DFlash2 (`K=7`) | 1.32M | ~15.3 ms | 207.9 *(3.50)* | 177.2 *(3.16)* |
-| **Recommended: `FP8Attn` + Calibrated KV + `radiance_fp8_gemm.so`** | **`Dflash2-FP8` (`K=7`)** | **1.44M** | **~13.8 ms** | **221.5 *(3.34)*** | **192.1 *(3.06)*** |
+| **Recommended: `FP8Attn` + Calibrated KV + `radiance_fp8_gemm.so`** | **`Dflash2-FP8` (`K=7`)** | **1.44M** *(2.34M w/ `KV_MEM`)* | **~13.8 ms** | **221.5 *(3.34)*** | **192.1 *(3.06)*** |
 | `vnext/` (DaisyRose-27B MXFP4, `vnext/RESULTS.md`) | DFlash2 (`K=7`) | 0.84M | ~24.7 ms | 171.3 *(4.17)* | 157.6 *(~4.0)* |
 
 ### Category Breakdown (Recommended `FP8Attn` + `Dflash2-FP8`)

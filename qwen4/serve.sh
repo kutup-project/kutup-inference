@@ -3,6 +3,8 @@
 # + Radiance overlay + Qwen4 DFlash2 support) on one or two Radeon AI PRO R9700 (gfx1201).
 #
 #   ./serve.sh                              Qwen4-35B-A3B-Quark-MXFP4-FP8Attn + Dflash2-FP8 (K=7), TP=2, port 8080
+#   KV_MEM=15500000000 CHUNK=4096 ./serve.sh  Max KV pool on 2x32 GB R9700 (~2.34M tokens / 8.94x @ 262K)
+#   MAMBA_SSM_DTYPE=float32 ./serve.sh      Use FP32 GDN SSM state instead of default FP16 (2240-tok blocks)
 #   DRAFTER=mtp ./serve.sh                  Use native Qwen4 MTP-3 instead of DFlash2
 #   DRAFTER= ./serve.sh                     No speculative decoding
 #   GPUS=0 ./serve.sh                       Single-card (TP=1)
@@ -22,6 +24,7 @@ SERVED_NAMES=${SERVED_NAMES:-Qwen4-35B-A3B}
 NAME=${NAME:-radiance-qwen4}; PORT=${PORT:-8080}; HOST=${HOST:-0.0.0.0}; GPUS=${GPUS:-0,1}
 TP=$(awk -F, '{print NF}' <<<"$GPUS")
 MAXLEN=${MAXLEN:-262144}; MAXSEQS=${MAXSEQS:-8}; CHUNK=${CHUNK:-8192}; GPU_UTIL=${GPU_UTIL:-0.90}
+MAMBA_SSM_DTYPE=${MAMBA_SSM_DTYPE-float16}; KV_MEM=${KV_MEM:-}
 STATE=${STATE:-$HOME/.cache/radiance-qwen4}
 R4D_SRC=${R4D_SRC:-$HOME/.cache/radiance-libr4d/b9e42ab-rx9}
 GFX1201_SO=${GFX1201_SO:-$STATE/gfx1201-so}
@@ -78,7 +81,8 @@ CMD=(docker run --name "$NAME" --privileged --ipc host --network host --shm-size
   -e TRITON_CACHE_DIR=/cache/triton -e AITER_ROOT_DIR=/cache/aiter
   -e PREPARE_ONLY="${PREPARE_ONLY:-0}" -e MODEL="$MODEL" -e SERVED_NAMES="$SERVED_NAMES"
   -e HOST="$HOST" -e PORT="$PORT" -e TP="$TP" -e MAXLEN="$MAXLEN" -e MAXSEQS="$MAXSEQS"
-  -e CHUNK="$CHUNK" -e GPU_UTIL="$GPU_UTIL" -e SPEC="$SPEC" -e TOOLS="${TOOLS:-1}"
+  -e CHUNK="$CHUNK" -e GPU_UTIL="$GPU_UTIL" -e MAMBA_SSM_DTYPE="$MAMBA_SSM_DTYPE" -e KV_MEM="$KV_MEM"
+  -e SPEC="$SPEC" -e TOOLS="${TOOLS:-1}"
   -e EXTRA="${EXTRA:-}"
   -v "$MODELS:/models:ro" -v "$REPO:/patches:ro" -v "$HERE:/overlay:ro"
   -v "$R4D_SRC:/r4d-src:ro" -v "$GFX1201_SO:/gfx1201-so:ro"
