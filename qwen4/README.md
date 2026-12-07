@@ -8,7 +8,7 @@ architecture as `../vnext/` while keeping `../vnext/` untouched on `v0.34.0` for
 
 - **Target (recommended, ~44.4 GB):** [`kutup-project/Qwen4-35B-A3B-Quark-MXFP4-FP8Attn-FP8PLE`](https://huggingface.co/kutup-project/Qwen4-35B-A3B-Quark-MXFP4-FP8Attn-FP8PLE) — OCP MXFP4 MoE + Quark per-channel FP8 attention projections (130 GDN+QSA linears) + calibrated FP8 QSA KV scales + native FP8 PLE (`~19 GiB` pinned host RAM/worker instead of ~40 GB).
 - **Draft (recommended, ~534 MB):** [`kutup-project/Qwen4-35B-A3B-Dflash2-FP8`](https://huggingface.co/kutup-project/Qwen4-35B-A3B-Dflash2-FP8) (`K=7`, Quark per-channel FP8 weights, BF16 conv/selector/KV cache).
-- **BF16-PLE / BF16-Attention fallbacks:** [`kutup-project/Qwen4-35B-A3B-Quark-MXFP4-FP8Attn`](https://huggingface.co/kutup-project/Qwen4-35B-A3B-Quark-MXFP4-FP8Attn) (BF16 PLE, 65 GB) or [`kutup-project/Qwen4-35B-A3B-Quark-MXFP4`](https://huggingface.co/kutup-project/Qwen4-35B-A3B-Quark-MXFP4) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`MODEL=Qwen4-35B-A3B-Quark-MXFP4 DRAFTER=Qwen4-35B-A3B-Dflash2 ./serve.sh`).
+- **BF16-Attention / BF16-PLE fallback (stock vLLM compatible):** [`kutup-project/Qwen4-35B-A3B-Quark-MXFP4`](https://huggingface.co/kutup-project/Qwen4-35B-A3B-Quark-MXFP4) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`MODEL=Qwen4-35B-A3B-Quark-MXFP4 DRAFTER=Qwen4-35B-A3B-Dflash2 ./serve.sh`).
 
 ## Native `gfx1201` HIP Kernels & Overlay
 
