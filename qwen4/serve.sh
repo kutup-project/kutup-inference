@@ -2,7 +2,7 @@
 # Serve Qwen4-35B-A3B MXFP4 with the Radiance gfx1201 kernel suite (r4d.so + radiance_mxfp4_fp8.so
 # + Radiance overlay + Qwen4 DFlash2 support) on one or two Radeon AI PRO R9700 (gfx1201).
 #
-#   ./serve.sh                              Qwen4-35B-A3B-Quark-MXFP4 + DFlash2 (K=7), TP=2, port 8080
+#   ./serve.sh                              Qwen4-35B-A3B-Quark-MXFP4-FP8Attn + Dflash2-FP8 (K=7), TP=2, port 8080
 #   DRAFTER=mtp ./serve.sh                  Use native Qwen4 MTP-3 instead of DFlash2
 #   DRAFTER= ./serve.sh                     No speculative decoding
 #   GPUS=0 ./serve.sh                       Single-card (TP=1)
@@ -16,8 +16,8 @@ die() { echo "qwen4/serve.sh: $*" >&2; exit 1; }
 IMAGE=${IMAGE:-$(awk '{print $NF; exit}' "$HERE/BASE")}
 NIGHTLY_SO_IMAGE=${NIGHTLY_SO_IMAGE:-vllm/vllm-openai-rocm:nightly}
 MODELS=${MODELS:-$HOME/models}
-MODEL=${MODEL:-Qwen4-35B-A3B-Quark-MXFP4}
-DRAFTER=${DRAFTER-Qwen4-35B-A3B-Dflash2}
+MODEL=${MODEL:-Qwen4-35B-A3B-Quark-MXFP4-FP8Attn}
+DRAFTER=${DRAFTER-Qwen4-35B-A3B-Dflash2-FP8}
 SERVED_NAMES=${SERVED_NAMES:-Qwen4-35B-A3B}
 NAME=${NAME:-radiance-qwen4}; PORT=${PORT:-8080}; HOST=${HOST:-0.0.0.0}; GPUS=${GPUS:-0,1}
 TP=$(awk -F, '{print NF}' <<<"$GPUS")

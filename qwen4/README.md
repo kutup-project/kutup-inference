@@ -4,61 +4,79 @@ Full Radiance `gfx1201` (dual Radeon AI PRO R9700, TP=2) overlay on top of
 `vllm/vllm-openai-rocm:qwen4` (`v0.35.0.dev0`, commit `683f0b06219e`), following the same
 architecture as `../vnext/` while keeping `../vnext/` untouched on `v0.34.0` for DaisyRose-27B.
 
+## Recommended Checkpoints (Hugging Face)
+
+- **Target (recommended):** [`kutup-project/Qwen4-35B-A3B-Quark-MXFP4-FP8Attn`](https://huggingface.co/kutup-project/Qwen4-35B-A3B-Quark-MXFP4-FP8Attn) — OCP MXFP4 MoE + Quark per-channel FP8 attention projections (130 GDN+QSA linears) + calibrated FP8 QSA KV scales across all 10 QSA layers.
+- **Draft (recommended):** [`kutup-project/Qwen4-35B-A3B-Dflash2-FP8`](https://huggingface.co/kutup-project/Qwen4-35B-A3B-Dflash2-FP8) (`K=7`, Quark per-channel FP8 weights, BF16 conv/selector/KV cache).
+- **BF16-Attention fallback:** [`kutup-project/Qwen4-35B-A3B-Quark-MXFP4`](https://huggingface.co/kutup-project/Qwen4-35B-A3B-Quark-MXFP4) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`MODEL=Qwen4-35B-A3B-Quark-MXFP4 DRAFTER=Qwen4-35B-A3B-Dflash2 ./serve.sh`).
+
 ## Native `gfx1201` HIP Kernels & Overlay
 
 Built automatically once per image into `~/.cache/radiance-qwen4/<key>/build`:
 
 1. **`radiance_mxfp4_moe.so`** (`../radiance_mxfp4_moe.hip`):
-   - Native `gfx1201` fused MXFP4 W4A16 MoE (`M <= 64`, BF16 activations × packed OCP MXFP4 weights).
-   - Groups routed `(token, slot)` pairs in LDS, fuses `gate + up + SiLU(gate)*up` in Kernel 1 and `down_proj + topk_weights + fp32 scatter-add` in Kernel 2 with zero BF16 weight materialization and zero per-call allocations (100% CUDA-graph safe).
-   - Measured **5.0× faster** than vLLM's emulation MoE at `M=8` (`768 µs → 153 µs/layer`, saving **~12.9 ms/step** end-to-end).
+   - Native `gfx1201` fused MXFP4 W4A16 decode MoE (`M <= 64`) + W4A8 FP8-WMMA prefill MoE (`M > 64`).
+   - Measured **5.0× faster** than vLLM's emulation MoE at `M=8` (`768 µs → 153 µs/layer`, saving **~12.9 ms/step**).
 2. **`radiance_qwen4_hc.so`** (`../radiance_qwen4_hc.hip`):
-   - Native `gfx1201` BF16-WMMA (`v_wmma_f32_16x16x16_bf16_w32_gfx12`) fused HyperConnection (`GatedResidual.combine_and_mix`, 81 calls/step, `M <= 16`).
-   - Fuses `combine + grouped GemmaRMSNorm`, split-K WMMA `down+inject`, and 4-wave WMMA `up + _hc_silu + sigmoid(gate)*xn + stream mean` in LDS (eliminates materializing `[M, 8192]` gate tensors in VRAM).
-   - Measured **2.05×–2.66× faster** (`74.5 µs → 36.4 µs/call` at `M=8`, bit-exact `err_out=0.00000`, saving **~2.8 ms/step** end-to-end).
-3. **`r4d.so`** (`libr4d` `b9e42ab` + `r4d_radiance_extras_rx9.patch`):
+   - Native `gfx1201` BF16-WMMA fused HyperConnection decode (`M <= 16`, **2.05×–2.66× faster**, saving **~2.8 ms/step**) + native prefill `combine_norm` (`1.82×` faster than Triton, `512–568 GB/s`) + fused `silu_split_inj` + `hc_up_gate_mix`.
+3. **`radiance_qsa.so`** (`../radiance_qsa.hip`):
+   - Native `gfx1201` exact BF16-WMMA QSA sparse paged attention (`7.92×` faster prefill, `2.9×` faster decode; supports calibrated non-unit FP8 `k_scale` / `v_scale` with zero inner-loop cost).
+   - Native `gfx1201` FP8-WMMA QSA indexer scorer (`qsa_paged_mqa_logits`, `7.3×–33×` faster than AITER at decode / medium-M, `100.00%` top-512 overlap).
+4. **`radiance_fp8_gemm.so`** (`../radiance_fp8_gemm.hip`):
+   - Native `gfx1201` small-M (`M <= 64`) row-wise FP8 `W8A16` decode GEMM (`0` spills, `16 waves/SIMD`, exact BF16 activations × FP8 weights up to `560 GB/s`, **`1.6×–1.87×` faster than cold-cache BF16** and **`3.5×–4.6×` faster than stock vLLM FP8**).
+5. **`r4d.so`** (`libr4d` `b9e42ab` + `r4d_radiance_extras_rx9.patch`):
    - One-shot P2P-BAR all-reduce (`ar_oneshot_2rank_exact` + 6-bit WHT `ar_oneshot_2rank_wht6`), replacing `PYNCCL` on all 80 all-reduces/step.
-   - Fused `gfx1201` GatedDeltaNet (`gdn_chunk_scan`, `gdn_conv_prep/update`, `gdn_kkt_solve`, `gdn_recurrent_update`, `gdn_fused_update`, `gdn_gated_rmsnorm`) for all 30 `linear_attention` layers (`head_k=128, head_v=128, conv_w=4`).
-4. **`radiance_mxfp4_fp8.so`** + **`radiance_verifyhead` / `radiance_drafthead`**:
+   - Fused `gfx1201` GatedDeltaNet (`gdn_chunk_scan`, `gdn_conv_prep/update`, `gdn_kkt_solve`, `gdn_recurrent_update`, `gdn_fused_update`, `gdn_gated_rmsnorm`) for all 30 `linear_attention` layers.
+6. **`radiance_mxfp4_fp8.so`** + **`radiance_verifyhead` / `radiance_drafthead`**:
    - W4A8 FP8-WMMA GEMM + decode kernel (`WPERM=1`) for dense MXFP4 linears, plus int2 `lm_head` + top-80 exact rerank for DFlash2.
-5. **`gfx1201` vLLM C++/HIP extensions**:
-   - Auto-extracts `_C.abi3.so`, `_C_stable_libtorch.abi3.so`, `_moe_C_stable_libtorch.abi3.so`, `_rocm_C.abi3.so` from `vllm/vllm-openai-rocm:nightly` once (the `qwen4` image omits `gfx1201`).
-6. **Qwen4 DFlash2 + QSA overlay patches** (verified via `verify_overlay.py`):
-   - `vllm/models/qwen4_exp/amd/model.py`: `EagleModelMixin` + `SupportsEagle3` auxiliary hidden-state capture (upstream `vllm#66787`), defaulting to `RADIANCE_QWEN4_AUX_TAP=block_input` (for `RadixArk/Qwen4-35B-A3B-Dflash2`; set `hc_mean` for `incoai` drafters).
-   - `vllm/model_executor/models/config.py`: admits `dflash` and `dspark` on `Qwen4Exp`.
-   - `vllm/models/qwen4_exp/common/qsa_indexer.py`: rounds QSA compressor ring capacity to a power-of-2 multiple of `compress_ratio` (`16` for `K=7`) so `block_size % capacity == 0`.
-   - `vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py`: dispatches `M <= 64` to `radiance_mxfp4_moe.so` and sets `RADIANCE_SKIP_ACT_QDQ=1` for prefill fallback.
+7. **`gfx1201` vLLM C++/HIP extensions** + **Qwen4 DFlash2 / QSA / FP8 overlay patches** (verified via `verify_overlay.py`).
 
 ## Serve
 
 ```bash
-./serve.sh                              # Qwen4-35B-A3B-Quark-MXFP4 + DFlash2 (K=7), TP=2, port 8080
-DRAFTER=mtp ./serve.sh                  # Native Qwen4 MTP-3 instead of DFlash2
-DRAFTER= ./serve.sh                     # No speculative decoding
-GPUS=0 ./serve.sh                       # Single R9700 (TP=1)
-PREPARE_ONLY=1 DETACH=0 ./serve.sh      # Build kernels + apply & verify overlay only
+./serve.sh                                                      # Recommended: FP8Attn + Dflash2-FP8 (K=7), TP=2, port 8080
+MODEL=Qwen4-35B-A3B-Quark-MXFP4 DRAFTER=Qwen4-35B-A3B-Dflash2 ./serve.sh  # BF16-Attn + BF16 DFlash2
+DRAFTER=mtp ./serve.sh                                          # Native Qwen4 MTP-3 instead of DFlash2
+DRAFTER= ./serve.sh                                             # No speculative decoding
+GPUS=0 ./serve.sh                                               # Single R9700 (TP=1)
+PREPARE_ONLY=1 DETACH=0 ./serve.sh                              # Build kernels + apply & verify overlay only
 ```
 
-## Verified Results (2× Radeon AI PRO R9700, PCIe Gen5 x8, TP=2, 2026-12-04)
+## Verified Results (2× Radeon AI PRO R9700, PCIe Gen5 x8, TP=2)
 
-Target: `kutup-project/Qwen4-35B-A3B-Quark-MXFP4` + Draft: `RadixArk/Qwen4-35B-A3B-Dflash2` (`K=7`).
-Validation: `vnext/tests/functest.py` **`ALL PASS`** (tools, vision, JSON schema, reasoning, thinking-off) and `vnext/tests/cachecorrect.py` **`3/3 PASS`** at 11.8K tokens.
+Validation: `functest.py` **`ALL PASS`** (tools, vision, JSON schema, reasoning, thinking-off), `cachecorrect.py` **`3/3 PASS`** at 11.8K tokens, and **3/3 exact needle retrieval** at 50K, 118K, and 208K tokens.
+
+### Short-Context Decode (`specdec_compare.py`, 18 prompts)
 
 | Setup | Spec Decode | KV Pool | Step Time | T=0 Mean tok/s (AL) | T=1 Mean tok/s (AL) |
 |---|---|---:|---:|---:|---:|
-| Official vLLM `qwen4` (stock, `PYNCCL`, FLA GDN, emulation MoE) | MTP-3 (`K=3`) | 1.57M | ~37.9 ms | 67.5 *(2.56, warm single prompt)* | — |
-| Radiance fork `qwen4/` v1 (`r4d.so` AR + GDN + W4A8 + int2 head) | DFlash2 (`K=7`) | 1.27M | ~31.4 ms | 92.9 *(3.42)* | 88.5 *(3.23)* |
-| Radiance fork `qwen4/` v2 (`+ radiance_mxfp4_moe.so`) | DFlash2 (`K=7`) | 1.27M | ~18.5 ms | 160.2 *(3.43)* | 141.6 *(3.13)* |
-| **Radiance fork `qwen4/` v3 (`+ radiance_qwen4_hc.so` BF16-WMMA)** | **DFlash2 (`K=7`)** | **1.27M** | **~15.7 ms** | **190.2 *(3.49)*** | **160.9 *(3.08)*** |
-| Radiance fork `vnext/` (DaisyRose-27B MXFP4, `vnext/RESULTS.md`) | DFlash2 (`K=7`) | 0.84M | ~24.7 ms | 171.3 *(4.17)* | 157.6 *(~4.0)* |
+| Official vLLM `qwen4` (stock, `PYNCCL`, FLA GDN, emulation MoE) | MTP-3 (`K=3`) | 1.57M | ~37.9 ms | 67.5 *(2.56)* | — |
+| `qwen4/` + `r4d` + `mxfp4_moe` + `qwen4_hc` (BF16-Attn) | BF16 DFlash2 (`K=7`) | 1.27M | ~15.7 ms | 190.2 *(3.49)* | 160.9 *(3.08)* |
+| `qwen4/` + `radiance_qsa` (attn + indexer) + prefill HC (BF16-Attn) | BF16 DFlash2 (`K=7`) | 1.32M | ~15.3 ms | 207.9 *(3.50)* | 177.2 *(3.16)* |
+| **Recommended: `FP8Attn` + Calibrated KV + `radiance_fp8_gemm.so`** | **`Dflash2-FP8` (`K=7`)** | **1.44M** | **~13.8 ms** | **221.5 *(3.34)*** | **192.1 *(3.06)*** |
+| `vnext/` (DaisyRose-27B MXFP4, `vnext/RESULTS.md`) | DFlash2 (`K=7`) | 0.84M | ~24.7 ms | 171.3 *(4.17)* | 157.6 *(~4.0)* |
 
-### 18-Prompt `vnext/tests/specdec_compare.py` Breakdown (Radiance `qwen4/` v3)
+### Category Breakdown (Recommended `FP8Attn` + `Dflash2-FP8`)
 
 | Category | T=0 tok/s | T=0 AL | T=1.0 (`top_p=0.95, top_k=20`) tok/s | T=1.0 AL |
 |---|---:|---:|---:|---:|
-| **Math** | **334.6** | **5.90** | **282.9** | **5.06** |
-| **Code** | **243.1** | **3.96** | **213.1** | **3.65** |
-| **Agent** | **171.4** | **2.80** | **140.2** | **2.40** |
-| **Chat** | **155.6** | **2.50** | **127.1** | **2.14** |
-| **Turkish** | **144.6** | **2.30** | **127.0** | **2.13** |
-| **Overall mean** | **190.2** | **3.49** | **160.9** | **3.08** |
+| **Math** | **387.6** | **5.52** | **326.9** | **4.88** |
+| **Code** | **264.6** | **3.61** | **252.5** | **3.67** |
+| **Agent** | **204.9** | **2.79** | **172.4** | **2.48** |
+| **Chat** | **183.6** | **2.48** | **155.9** | **2.23** |
+| **Turkish** | **171.4** | **2.29** | **144.9** | **2.06** |
+| **Overall mean** | **221.5** | **3.34** | **192.1** | **3.06** |
+
+### Long-Context Prefill, Prefix Cache & Decode (Recommended `FP8Attn` + `Dflash2-FP8`)
+
+| Context | Cold TTFT (Throughput) | Cached TTFT | Decode Step Latency | Needle Retrieval |
+|---|---:|---:|---:|:---:|
+| **50K** (`49,756` tok) | **`3.80s`** (`13,082 tok/s`) | **`0.11s`** (`437K tok/s`) | **`13.79–13.86 ms/step`** | **PASS** |
+| **118K** (`120,221` tok) | **`9.35s`** (`12,855 tok/s`) | **`0.20s`** (`610K tok/s`) | **`14.19–14.29 ms/step`** | **PASS** |
+| **208K** (`208,484` tok) | **`14.76s`** (`~12.5K tok/s` uncached) | **`0.14s`** (`1.44M tok/s`) | **`14.42–14.54 ms/step`** | **PASS** |
+
+## Reproduction Tools (`qwen4/tools/`)
+
+- `calibrate_qsa_kv.py` / `calibrate_qsa_kv_ext.py` — calibrates post-RoPE FP8 `k_scale`/`v_scale` across all 10 QSA layers.
+- `quantize_qwen4_fp8_attn.py` — builds `Qwen4-35B-A3B-Quark-MXFP4-FP8Attn` (hardlinks unchanged shards).
+- `quantize_dflash2_fp8.py` — builds `Qwen4-35B-A3B-Dflash2-FP8`.
