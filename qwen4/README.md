@@ -44,6 +44,21 @@ GPUS=0 ./serve.sh                                               # Single R9700 (
 PREPARE_ONLY=1 DETACH=0 ./serve.sh                              # Build kernels + apply & verify overlay only
 ```
 
+## API Endpoints (OpenAI + Anthropic Messages)
+
+`vllm/vllm-openai-rocm:qwen4` (`v0.35.0.dev0`) serves both **OpenAI-compatible** (`/v1/chat/completions`) and **Anthropic Messages API** (`/v1/messages`, `/v1/messages/count_tokens`) endpoints on the same port (`8080`):
+
+```bash
+# Anthropic Messages API (works with Anthropic SDK & Claude Code)
+curl http://localhost:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"Qwen4-35B-A3B","max_tokens":256,"messages":[{"role":"user","content":"Hello!"}]}'
+
+# Claude Code against local Qwen4
+ANTHROPIC_BASE_URL=http://localhost:8080 ANTHROPIC_API_KEY=none claude --model Qwen4-35B-A3B
+```
+
 ## Verified Results (2× Radeon AI PRO R9700, PCIe Gen5 x8, TP=2)
 
 Validation: `functest.py` **`ALL PASS`** (tools, vision, JSON schema, reasoning, thinking-off), `cachecorrect.py` **`3/3 PASS`** at 11.8K tokens, and **3/3 exact needle retrieval** at 50K, 118K, and 208K tokens.

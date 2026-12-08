@@ -12,6 +12,15 @@ hf download kutup-project/medgemma-27b-it-Quark-AWQ-MXFP4 \
 GPUS=0 ./medgemma/serve.sh     # 1× R9700 (TP=1), 32K context, port 8080
 ```
 
+Exposes both **OpenAI** (`/v1/chat/completions`) and **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) APIs on port `8080`:
+
+```bash
+curl http://localhost:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"medgemma-27b-it","max_tokens":256,"messages":[{"role":"user","content":"Hello!"}]}'
+```
+
 ## Verified Results (Radeon AI PRO R9700, `gfx1201`, BF16 KV cache)
 
 | Hardware | Weights / GPU | Context | KV Pool | Cold Prefill (8.2K) | Cached TTFT | Decode (1 stream) | 8 Concurrent Streams | Image Input |
