@@ -22,7 +22,7 @@ if [ "$TP" = 1 ]; then
 else
   MAXLEN=${MAXLEN:-131072}; MAXSEQS=${MAXSEQS:-8}; CHUNK=${CHUNK:-8192}
 fi
-GPU_UTIL=${GPU_UTIL:-0.90}
+GPU_UTIL=${GPU_UTIL:-0.90}; TOOLS=${TOOLS:-1}; TOOL_PARSER=${TOOL_PARSER:-pythonic}
 STATE=${STATE:-$HOME/.cache/radiance-qwen4}
 R4D_SRC=${R4D_SRC:-$HOME/.cache/radiance-libr4d/b9e42ab-rx9}
 GFX1201_SO=${GFX1201_SO:-$STATE/gfx1201-so}
@@ -69,6 +69,8 @@ for so in _C.abi3.so _C_stable_libtorch.abi3.so _moe_C_stable_libtorch.abi3.so _
   [ -f "/gfx1201-so/$so" ] && cp "/gfx1201-so/$so" "$SP/vllm/$so"
 done
 python3 /overlay/apply_overlay.py | grep -v "^  \(BASE\|NEW\) " || true
+ARGS=()
+[ "${TOOLS:-1}" = 1 ] && ARGS+=(--enable-auto-tool-choice --tool-call-parser "$TOOL_PARSER")
 # shellcheck disable=SC2086
 exec vllm serve "/models/$MODEL" --served-model-name $SERVED_NAMES \
   --host "$HOST" --port "$PORT" \
@@ -78,7 +80,7 @@ exec vllm serve "/models/$MODEL" --served-model-name $SERVED_NAMES \
   --max-num-seqs "$MAXSEQS" \
   --max-num-batched-tokens "$CHUNK" \
   --kv-cache-dtype auto \
-  --enable-prefix-caching ${EXTRA:-}
+  --enable-prefix-caching "${ARGS[@]}" ${EXTRA:-}
 '
 
 CMD=(docker run --name "$NAME" --privileged --ipc host --network host --shm-size 16g
@@ -95,7 +97,7 @@ CMD=(docker run --name "$NAME" --privileged --ipc host --network host --shm-size
   -e TRITON_CACHE_DIR=/cache/triton -e AITER_ROOT_DIR=/cache/aiter
   -e MODEL="$MODEL" -e SERVED_NAMES="$SERVED_NAMES" -e HOST="$HOST" -e PORT="$PORT"
   -e TP="$TP" -e MAXLEN="$MAXLEN" -e MAXSEQS="$MAXSEQS" -e CHUNK="$CHUNK"
-  -e GPU_UTIL="$GPU_UTIL" -e EXTRA="${EXTRA:-}"
+  -e GPU_UTIL="$GPU_UTIL" -e TOOLS="$TOOLS" -e TOOL_PARSER="$TOOL_PARSER" -e EXTRA="${EXTRA:-}"
   -v "$MODELS:/models:ro" -v "$REPO:/patches:ro" -v "$QWEN4:/overlay:ro"
   -v "$R4D_SRC:/r4d-src:ro" -v "$GFX1201_SO:/gfx1201-so:ro"
   -v "$BUILD:/build" -v "$CACHE:/cache"
