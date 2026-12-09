@@ -24,7 +24,7 @@ SERVED_NAMES=${SERVED_NAMES:-Qwen4-35B-A3B}
 NAME=${NAME:-radiance-qwen4}; PORT=${PORT:-8080}; HOST=${HOST:-0.0.0.0}; GPUS=${GPUS:-0,1}
 TP=$(awk -F, '{print NF}' <<<"$GPUS")
 MAXLEN=${MAXLEN:-262144}; MAXSEQS=${MAXSEQS:-8}; CHUNK=${CHUNK:-8192}; GPU_UTIL=${GPU_UTIL:-0.90}
-MAMBA_SSM_DTYPE=${MAMBA_SSM_DTYPE-float16}; KV_MEM=${KV_MEM:-}
+MAMBA_SSM_DTYPE=${MAMBA_SSM_DTYPE-float16}; KV_MEM=${KV_MEM:-}; KV_OFFLOAD_GB=${KV_OFFLOAD_GB:-32}
 STATE=${STATE:-$HOME/.cache/radiance-qwen4}
 R4D_SRC=${R4D_SRC:-$HOME/.cache/radiance-libr4d/b9e42ab-rx9}
 GFX1201_SO=${GFX1201_SO:-$STATE/gfx1201-so}
@@ -70,6 +70,11 @@ KEY=$(printf '%s' "$IMAGE" | sha256sum | cut -c1-12)
 BUILD=$STATE/$KEY/build; CACHE=$STATE/$KEY/cache
 HIP_IDS=$(seq -s, 0 $((TP - 1)))
 
+EXTRA_ARGS="${EXTRA:-}"
+if [ "${KV_OFFLOAD_GB:-0}" != "0" ] && [ -n "${KV_OFFLOAD_GB:-}" ]; then
+  EXTRA_ARGS="$EXTRA_ARGS --kv-offloading-backend native --kv-offloading-size $KV_OFFLOAD_GB"
+fi
+
 CMD=(docker run --name "$NAME" --privileged --ipc host --network host --shm-size 16g
   --cap-add SYS_PTRACE --security-opt seccomp=unconfined
   --device /dev/kfd --device /dev/dri
@@ -83,7 +88,7 @@ CMD=(docker run --name "$NAME" --privileged --ipc host --network host --shm-size
   -e HOST="$HOST" -e PORT="$PORT" -e TP="$TP" -e MAXLEN="$MAXLEN" -e MAXSEQS="$MAXSEQS"
   -e CHUNK="$CHUNK" -e GPU_UTIL="$GPU_UTIL" -e MAMBA_SSM_DTYPE="$MAMBA_SSM_DTYPE" -e KV_MEM="$KV_MEM"
   -e SPEC="$SPEC" -e TOOLS="${TOOLS:-1}"
-  -e EXTRA="${EXTRA:-}"
+  -e EXTRA="$EXTRA_ARGS"
   -v "$MODELS:/models:ro" -v "$REPO:/patches:ro" -v "$HERE:/overlay:ro"
   -v "$R4D_SRC:/r4d-src:ro" -v "$GFX1201_SO:/gfx1201-so:ro"
   -v "$BUILD:/build" -v "$CACHE:/cache"
