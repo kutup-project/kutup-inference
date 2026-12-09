@@ -61,6 +61,7 @@ python3 /overlay/verify_overlay.py
 if [ "${PREPARE_ONLY:-0}" = 1 ]; then echo "[radiance-qwen4] prepared, no serve"; exit 0; fi
 
 ARGS=()
+[ -n "${MAXLEN:-}" ] && ARGS+=(--max-model-len "$MAXLEN")
 [ -n "${MAMBA_SSM_DTYPE:-}" ] && ARGS+=(--mamba-cache-dtype bfloat16 --mamba-ssm-cache-dtype "$MAMBA_SSM_DTYPE")
 [ -n "${KV_MEM:-}" ] && ARGS+=(--kv-cache-memory-bytes "$KV_MEM")
 [ -n "${SPEC:-}" ] && ARGS+=(--speculative-config "$SPEC")
@@ -71,7 +72,6 @@ exec vllm serve "/models/$MODEL" --served-model-name $SERVED_NAMES \
   --trust-remote-code \
   --tensor-parallel-size "$TP" \
   --gpu-memory-utilization "$GPU_UTIL" \
-  --max-model-len "$MAXLEN" \
   --max-num-seqs "$MAXSEQS" \
   --max-num-batched-tokens "$CHUNK" \
   --kv-cache-dtype fp8 \
