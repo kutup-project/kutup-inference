@@ -42,7 +42,6 @@ from ..common.hyperconnection import (
     HyperConnectionConfig,
 )
 from .ops.hc import (
-    _grouped_gemma_rmsnorm,
     _hc_combine_norm,
     _hc_gate_mix,
     _hc_silu,
@@ -51,8 +50,6 @@ from .ops.hc import (
     hc_combine_norm,
     hc_gate_mix,
     hc_silu,
-    hc_up_gate_mix,
-    hc_up_gate_mix_supported,
 )
 
 logger = init_logger(__name__)
@@ -125,216 +122,6 @@ direct_register_custom_op(
     op_func=_hc_two_stage_combine_and_mix,
     fake_impl=_hc_two_stage_combine_and_mix_fake,
 )
-
-
-def _hc_unfused_mix(
-    xn: torch.Tensor,
-    w_down: torch.Tensor,
-    w_up: torch.Tensor,
-    hc_count: int,
-    hc_lowrank: int,
-    n_inject: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    down = rocm_unquantized_gemm_impl(xn, w_down)
-    lowrank = _hc_silu(down[:, :hc_lowrank], hc_count)
-    if hc_up_gate_mix_supported(w_up, hc_count):
-        block_input = hc_up_gate_mix(lowrank, xn, w_up)
-    else:
-        gate = rocm_unquantized_gemm_impl(lowrank, w_up)
-        block_input = _hc_gate_mix(xn, gate, hc_count)
-    return block_input, down[:, hc_lowrank : hc_lowrank + n_inject]
-
-
-def _hc_fused_combine_and_mix(
-    residual: torch.Tensor,
-    block_output: torch.Tensor,
-    injection: torch.Tensor,
-    norm_weight: torch.Tensor,
-    w_down: torch.Tensor,
-    w_down_folded: torch.Tensor | None,
-    w_up: torch.Tensor,
-    fused_down: torch.Tensor,
-    fused_up: torch.Tensor,
-    fused_w1: torch.Tensor,
-    eps: float,
-    hc_count: int,
-    hc_lowrank: int,
-    n_inject: int,
-    two_stage_max_tokens: int,
-    fused_max_tokens: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # The graph is compiled for a symbolic token count, so the choice between
-    # the two-stage, fused and unfused kernels has to be made here. Every
-    # branch returns the injection as a column slice of a
-    # [tokens, w_down.shape[0]] buffer.
-    num_tokens = residual.shape[0]
-    if w_down_folded is not None and 1 <= num_tokens <= two_stage_max_tokens:
-        return rocm_aiter_ops.hc_two_stage_combine_and_mix(
-            residual=residual,
-            block_output=block_output,
-            injection=injection,
-            norm_weight=norm_weight,
-            w_down_inject_folded=w_down_folded,
-            w_up=w_up,
-            hc_count=hc_count,
-            hc_lowrank=hc_lowrank,
-            eps=eps,
-        )
-    if 1 <= num_tokens <= _HC_FUSED_TWO_KERNEL_MAX_TOKENS and fused_max_tokens:
-        from amd_kernels.norm import hc_combine_mix
-
-        out, block_input, injection = hc_combine_mix(
-            residual.contiguous(),
-            block_output.contiguous(),
-            injection,
-            fused_down,
-            fused_up,
-            fused_w1,
-            hc_lowrank,
-            n_inject,
-            eps,
-        )
-        return out, block_input, injection
-    if 1 <= num_tokens <= fused_max_tokens:
-        from amd_kernels.norm import hc_apply_inject, hc_mix
-
-        out, sumsq = hc_apply_inject(
-            residual.contiguous(),
-            block_output.contiguous(),
-            injection,
-            rank=hc_lowrank,
-        )
-        block_input, injection = hc_mix(
-            out, fused_down, fused_up, fused_w1, hc_lowrank, n_inject, eps, sumsq
-        )
-        return out, block_input, injection
-
-    out, xn = _hc_combine_norm(
-        residual, block_output, injection, norm_weight, eps, hc_count
-    )
-    block_input, injection = _hc_unfused_mix(
-        xn, w_down, w_up, hc_count, hc_lowrank, n_inject
-    )
-    return out, block_input, injection
-
-
-def _hc_fused_combine_and_mix_fake(
-    residual: torch.Tensor,
-    block_output: torch.Tensor,
-    injection: torch.Tensor,
-    norm_weight: torch.Tensor,
-    w_down: torch.Tensor,
-    w_down_folded: torch.Tensor | None,
-    w_up: torch.Tensor,
-    fused_down: torch.Tensor,
-    fused_up: torch.Tensor,
-    fused_w1: torch.Tensor,
-    eps: float,
-    hc_count: int,
-    hc_lowrank: int,
-    n_inject: int,
-    two_stage_max_tokens: int,
-    fused_max_tokens: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    n, dim = residual.shape
-    down = residual.new_empty((n, w_down.shape[0]))
-    return (
-        residual.new_empty(residual.shape),
-        residual.new_empty((n, dim // hc_count)),
-        down[:, hc_lowrank : hc_lowrank + n_inject],
-    )
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_hc_fused_combine_and_mix",
-    op_func=_hc_fused_combine_and_mix,
-    fake_impl=_hc_fused_combine_and_mix_fake,
-)
-
-
-def _hc_fused_mix(
-    hidden_states: torch.Tensor,
-    norm_weight: torch.Tensor,
-    w_down: torch.Tensor,
-    w_up: torch.Tensor,
-    fused_down: torch.Tensor,
-    fused_up: torch.Tensor,
-    fused_w1: torch.Tensor,
-    eps: float,
-    hc_count: int,
-    hc_lowrank: int,
-    n_inject: int,
-    fused_max_tokens: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    num_tokens = hidden_states.shape[0]
-    if 1 <= num_tokens <= _HC_FUSED_TWO_KERNEL_MAX_TOKENS and fused_max_tokens:
-        from amd_kernels.norm import hc_combine_mix
-
-        _, block_input, injection = hc_combine_mix(
-            hidden_states.contiguous(),
-            None,
-            None,
-            fused_down,
-            fused_up,
-            fused_w1,
-            hc_lowrank,
-            n_inject,
-            eps,
-        )
-        return block_input, injection
-    if 1 <= num_tokens <= fused_max_tokens:
-        from amd_kernels.norm import hc_mix
-
-        return hc_mix(
-            hidden_states.contiguous(),
-            fused_down,
-            fused_up,
-            fused_w1,
-            hc_lowrank,
-            n_inject,
-            eps,
-        )
-    xn = _grouped_gemma_rmsnorm(hidden_states, norm_weight, eps, hc_count)
-    return _hc_unfused_mix(xn, w_down, w_up, hc_count, hc_lowrank, n_inject)
-
-
-def _hc_fused_mix_fake(
-    hidden_states: torch.Tensor,
-    norm_weight: torch.Tensor,
-    w_down: torch.Tensor,
-    w_up: torch.Tensor,
-    fused_down: torch.Tensor,
-    fused_up: torch.Tensor,
-    fused_w1: torch.Tensor,
-    eps: float,
-    hc_count: int,
-    hc_lowrank: int,
-    n_inject: int,
-    fused_max_tokens: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    n, dim = hidden_states.shape
-    down = hidden_states.new_empty((n, w_down.shape[0]))
-    return (
-        hidden_states.new_empty((n, dim // hc_count)),
-        down[:, hc_lowrank : hc_lowrank + n_inject],
-    )
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_hc_fused_mix",
-    op_func=_hc_fused_mix,
-    fake_impl=_hc_fused_mix_fake,
-)
-
-# Token counts per path with the fused kernels (MI355X, Qwen4-35B-A3B HC sites,
-# K=8192 R=256, us per site): the AITER two-stage kernels win up to 2 tokens
-# (7.9 at 1), the two-kernel fused site up to 16 (9.7 at 8 vs 17.5 unfused), the
-# four-kernel site up to 192 (21.3 at 128 vs 24.7), and the unfused chain above.
-_HC_TWO_STAGE_MAX_TOKENS_WITH_FUSED = 2
-_HC_FUSED_TWO_KERNEL_MAX_TOKENS = 16
-_HC_FUSED_MAX_TOKENS = 192
-# (n_inject, eps) shapes whose FlyDSL kernels were compiled for every row bucket.
-_hc_fused_prewarmed: set[tuple[int, int, int, float]] = set()
 
 
 # ---------------------------------------------------------------------------
@@ -459,50 +246,6 @@ class GatedResidual(nn.Module):
                     self.hc_lowrank,
                 )
 
-        # Fused FlyDSL HC from amd-kernels (amd_kernels.norm.hc_mix_*): the
-        # combine is elementwise and the grouped RMSNorm, down+inject, SiLU, up,
-        # gate and stream mean run in two or four kernels.
-        # process_weights_after_loading packs its weights.
-        self.n_inject = self.hc_count if use_combine else 0
-        self.hc_fused_max_tokens = 0
-        if (
-            not envs.VLLM_BATCH_INVARIANT
-            and config.params_dtype == act_dtype == torch.bfloat16
-            and rocm_aiter_ops.is_hc_fused_enabled()
-        ):
-            from amd_kernels.norm import hc_mix_down_rows, hc_mix_layer_blocker
-
-            down_rows = self.hc_lowrank + self.n_inject + self.pad_size
-            reason = (
-                "hc_count must be 4"
-                if self.hc_count != 4
-                else hc_mix_layer_blocker(
-                    self.hidden_size, self.hc_lowrank, self.n_inject
-                )
-            )
-            if reason is None and down_rows != hc_mix_down_rows(
-                self.hc_lowrank, self.n_inject
-            ):
-                reason = f"{down_rows} down rows"
-            if reason is None:
-                self.hc_fused_max_tokens = _HC_FUSED_MAX_TOKENS
-                if self.hc_two_stage_max_tokens:
-                    self.hc_two_stage_max_tokens = min(
-                        self.hc_two_stage_max_tokens,
-                        _HC_TWO_STAGE_MAX_TOKENS_WITH_FUSED,
-                    )
-                logger.info_once(
-                    "Using amd-kernels fused HC for <= %d tokens (AITER two-stage "
-                    "HC for <= %d).",
-                    self.hc_fused_max_tokens,
-                    self.hc_two_stage_max_tokens,
-                )
-            else:
-                logger.warning_once(
-                    "amd-kernels fused HC declined (%s); using the unfused kernels.",
-                    reason,
-                )
-
     # hc_norm.weight requires grad, so outside no_grad the fold would keep its
     # fp32 intermediates alive through the buffer's autograd graph.
     @torch.no_grad()
@@ -515,84 +258,10 @@ class GatedResidual(nn.Module):
                     w_down_inject, self.hc_norm.weight, self.hc_count
                 )
             )
-        if self.hc_fused_max_tokens:
-            from amd_kernels.norm import pack_hc_mix_weights, warmup_hc_mix
-
-            w_down = self._w_down
-            r, ni = self.hc_lowrank, self.n_inject
-            down, up, w1 = pack_hc_mix_weights(
-                w_down[:r],
-                self.input_mix_weight_up.weight,
-                w_down[r : r + ni] if ni else None,
-                self.hc_norm.weight,
-            )
-            self.register_buffer("hc_fused_down", down, persistent=False)
-            self.register_buffer("hc_fused_up", up, persistent=False)
-            self.register_buffer("hc_fused_w1", w1, persistent=False)
-            eps = float(self.config.rms_norm_eps)
-            key = (self.hyper_hidden_size, r, ni, eps)
-            if key not in _hc_fused_prewarmed:
-                # Compile every row bucket now: none may compile in a graph capture.
-                warmup_hc_mix(
-                    down,
-                    up,
-                    w1,
-                    r,
-                    ni,
-                    eps,
-                    down.device,
-                    _HC_FUSED_TWO_KERNEL_MAX_TOKENS,
-                )
-                _hc_fused_prewarmed.add(key)
-
-    @property
-    def _w_down(self) -> torch.Tensor:
-        linear = (
-            self.input_mix_weight_down_block_inject
-            if self.use_combine
-            else self.input_mix_weight_down
-        )
-        return linear.weight
-
-    @property
-    def _use_fused(self) -> bool:
-        # LoRA wraps the projections after __init__, and the ops read their
-        # weights directly, which would skip the adapter's delta.
-        down_cls = MergedColumnParallelLinear if self.use_combine else ReplicatedLinear
-        down = (
-            self.input_mix_weight_down_block_inject
-            if self.use_combine
-            else self.input_mix_weight_down
-        )
-        return (
-            self.hc_fused_max_tokens > 0
-            and type(self.input_mix_weight_up) is ReplicatedLinear
-            and type(down) is down_cls
-        )
 
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        if self._use_fused:
-            block_input, injection = torch.ops.vllm.qwen4_exp_hc_fused_mix(
-                hidden_states,
-                self.hc_norm.weight,
-                self._w_down,
-                self.input_mix_weight_up.weight,
-                self.hc_fused_down,
-                self.hc_fused_up,
-                self.hc_fused_w1,
-                self.config.rms_norm_eps,
-                self.hc_count,
-                self.hc_lowrank,
-                self.n_inject,
-                self.hc_fused_max_tokens,
-            )
-            return (
-                hidden_states,
-                block_input,
-                injection if self.use_combine else None,
-            )
         xn = grouped_gemma_rmsnorm(
             hidden_states,
             self.hc_norm.weight,
@@ -627,32 +296,6 @@ class GatedResidual(nn.Module):
         block's mix. Its combine with `block_output` is fused with this
         module's input RMSNorm.
         """
-        if self._use_fused:
-            hidden_states, block_input, injection = (
-                torch.ops.vllm.qwen4_exp_hc_fused_combine_and_mix(
-                    hidden_states,
-                    prev_block_output,
-                    prev_injection,
-                    self.hc_norm.weight,
-                    self._w_down,
-                    self.w_down_inject_folded if self.hc_two_stage_max_tokens else None,
-                    self.input_mix_weight_up.weight,
-                    self.hc_fused_down,
-                    self.hc_fused_up,
-                    self.hc_fused_w1,
-                    self.config.rms_norm_eps,
-                    self.hc_count,
-                    self.hc_lowrank,
-                    self.n_inject,
-                    self.hc_two_stage_max_tokens,
-                    self.hc_fused_max_tokens,
-                )
-            )
-            return (
-                hidden_states,
-                block_input,
-                injection if self.use_combine else None,
-            )
         if (
             self.hc_two_stage_max_tokens
             # LoRA wraps the projections after __init__, and the op reads their

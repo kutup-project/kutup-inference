@@ -236,13 +236,10 @@ def _build_qsa_metadata_kernel(
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
 
-    # CUDA-graph invariant for update_draft_decode_metadata(): all live-batch
-    # values (num_mapped_tokens, seq_lens, common_slot_mapping) must be read
-    # from device buffers rather than passed as host scalars, because captured
-    # graphs are replayed across smaller live batches and updated draft steps.
-    num_mapped_tokens = tl.load(query_start_loc_ptr + num_reqs)
-
     pid = tl.program_id(0)
+    # Read the mapped-token count on device so that a replayed CUDA graph sees
+    # the padding of the replayed batch, not of the captured one.
+    num_mapped_tokens = tl.load(query_start_loc_ptr + num_reqs)
     token_idx = pid * TOKEN_BLOCK_SIZE + tl.arange(0, TOKEN_BLOCK_SIZE)
     store_mask = token_idx < num_tokens
     mapped = token_idx < num_mapped_tokens
@@ -395,47 +392,64 @@ def _build_qsa_metadata_kernel(
 
 
 def build_qsa_metadata_triton(
-    attn_metadata: "CommonAttentionMetadata | QSAIndexerMetadata",
-    token_to_req_buffer: torch.Tensor | None = None,
-    logical_positions_buffer: torch.Tensor | None = None,
-    visible_blocks_buffer: torch.Tensor | None = None,
-    slot_mapping_buffer: torch.Tensor | None = None,
+    common_attn_metadata: CommonAttentionMetadata,
+    token_to_req_buffer: torch.Tensor,
+    logical_positions_buffer: torch.Tensor,
+    visible_blocks_buffer: torch.Tensor,
+    slot_mapping_buffer: torch.Tensor,
     *,
-    storage_block_size: int | None = None,
-    compress_ratio: int | None = None,
+    storage_block_size: int,
+    compress_ratio: int,
     circular_buffer_size: int = 0,
     k_work_metadata_buffer: torch.Tensor | None = None,
     request_capacity: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build or refresh QSA indexer cache and optional pre-indexer work metadata."""
-    if isinstance(attn_metadata, QSAIndexerMetadata):
-        num_tokens = attn_metadata.token_to_req.shape[0]
-        common_slot_mapping = attn_metadata.common_slot_mapping
-        block_table = attn_metadata.block_table
-        token_to_req = attn_metadata.token_to_req
-        logical_positions = attn_metadata.logical_positions
-        visible_blocks = attn_metadata.visible_blocks
-        slot_mapping = attn_metadata.slot_mapping
-        storage_block_size = attn_metadata.storage_block_size
-        compress_ratio = attn_metadata.compress_ratio
-    else:
-        assert (
-            token_to_req_buffer is not None
-            and logical_positions_buffer is not None
-            and visible_blocks_buffer is not None
-            and slot_mapping_buffer is not None
-            and storage_block_size is not None
-            and compress_ratio is not None
-        )
-        num_tokens = attn_metadata.num_actual_tokens
-        common_slot_mapping = attn_metadata.slot_mapping
-        block_table = attn_metadata.block_table_tensor
-        token_to_req = token_to_req_buffer[:num_tokens]
-        logical_positions = logical_positions_buffer[:num_tokens]
-        visible_blocks = visible_blocks_buffer[:num_tokens]
-        slot_mapping = slot_mapping_buffer[:num_tokens]
+    """Build QSA indexer cache and optional pre-indexer work metadata."""
+    num_tokens = common_attn_metadata.num_actual_tokens
+    token_to_req = token_to_req_buffer[:num_tokens]
+    logical_positions = logical_positions_buffer[:num_tokens]
+    visible_blocks = visible_blocks_buffer[:num_tokens]
+    slot_mapping = slot_mapping_buffer[:num_tokens]
+    if num_tokens == 0 and k_work_metadata_buffer is None:
+        return token_to_req, logical_positions, visible_blocks, slot_mapping
+    _launch_qsa_metadata_kernel(
+        common_attn_metadata.query_start_loc,
+        common_attn_metadata.seq_lens,
+        common_attn_metadata.slot_mapping,
+        common_attn_metadata.block_table_tensor,
+        token_to_req,
+        logical_positions,
+        visible_blocks,
+        slot_mapping,
+        k_work_metadata_buffer,
+        storage_block_size=storage_block_size,
+        compress_ratio=compress_ratio,
+        circular_buffer_size=circular_buffer_size,
+        request_capacity=request_capacity,
+    )
+    if circular_buffer_size == 0 and compress_ratio == 1:
+        slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
+    return token_to_req, logical_positions, visible_blocks, slot_mapping
 
-    query_start_loc = attn_metadata.query_start_loc
+
+def _launch_qsa_metadata_kernel(
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    common_slot_mapping: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    logical_positions: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_work_metadata_buffer: torch.Tensor | None,
+    *,
+    storage_block_size: int,
+    compress_ratio: int,
+    circular_buffer_size: int,
+    request_capacity: int | None,
+) -> None:
+    """Fill QSA metadata in place; capture-safe given fixed shapes and scalars."""
+    num_tokens = token_to_req.shape[0]
     num_reqs = query_start_loc.shape[0] - 1
     assert num_reqs > 0
 
@@ -450,9 +464,6 @@ def build_qsa_metadata_triton(
         request_scan_size = 1
         max_num_work = 0
 
-    if num_tokens == 0 and k_work_metadata_buffer is None:
-        return token_to_req, logical_positions, visible_blocks, slot_mapping
-
     num_search_steps = int(math.ceil(math.log2(num_reqs)))
     work_search_steps = int(math.ceil(math.log2(num_reqs)))
     # The same grid covers token tiles and, for the compressed cache, work tiles.
@@ -462,7 +473,7 @@ def build_qsa_metadata_triton(
     )
     _build_qsa_metadata_kernel[(max(num_token_blocks, num_work_blocks, 1),)](
         query_start_loc,
-        attn_metadata.seq_lens,
+        seq_lens,
         common_slot_mapping,
         block_table,
         token_to_req,
@@ -487,9 +498,6 @@ def build_qsa_metadata_triton(
         WORK_BLOCK_SIZE=256,
         num_warps=4,
     )
-    if circular_buffer_size == 0 and compress_ratio == 1:
-        slot_mapping = common_slot_mapping[:num_tokens]
-    return token_to_req, logical_positions, visible_blocks, slot_mapping
 
 
 def _build_qsa_metadata_torch(
@@ -606,8 +614,6 @@ class QSAIndexerMetadata(AttentionMetadata):
 
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
-    # Source per-token slots reread by `update_draft_decode_metadata`.
-    common_slot_mapping: torch.Tensor
     seq_lens: torch.Tensor
     query_start_loc: torch.Tensor
     token_to_req: torch.Tensor
@@ -619,6 +625,7 @@ class QSAIndexerMetadata(AttentionMetadata):
     # Task 0 per request also saves the raw-K suffix, even without a complete group.
     # Empty for raw or uncompressed caches.
     k_work_metadata: torch.Tensor  # [num_k_work, 2]
+    common_slot_mapping: torch.Tensor
     num_actual_tokens: int
     num_decodes: int
     num_decode_tokens: int
@@ -636,7 +643,6 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
     """Build QSA metadata from vLLM's cache-group-specific common metadata."""
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-    # The in-place update reruns the Triton metadata kernel.
     supports_draft_decode_metadata_update = HAS_TRITON
 
     def __init__(
@@ -744,13 +750,13 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         return QSAIndexerMetadata(
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=slot_mapping,
-            common_slot_mapping=common_attn_metadata.slot_mapping,
             seq_lens=common_attn_metadata.seq_lens,
             query_start_loc=common_attn_metadata.query_start_loc,
             token_to_req=token_to_req,
             logical_positions=logical_positions,
             visible_blocks=visible_blocks,
             k_work_metadata=k_work_metadata,
+            common_slot_mapping=common_attn_metadata.slot_mapping,
             num_actual_tokens=num_tokens,
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,
@@ -764,17 +770,24 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         )
 
     def update_draft_decode_metadata(self, metadata: QSAIndexerMetadata) -> None:
-        """Refresh token and work metadata rows in place for the next draft step."""
-        assert metadata.num_prefills == 0, "draft decode steps hold no prefills"
+        if metadata.num_actual_tokens == 0:
+            return
         build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
-        # Downstream draft kernels must wait for refreshed metadata before
-        # reading it (do not overlap reads via PDL).
-        build_qsa_metadata_triton(
-            metadata,
+        _launch_qsa_metadata_kernel(
+            metadata.query_start_loc,
+            metadata.seq_lens,
+            metadata.common_slot_mapping,
+            metadata.block_table,
+            metadata.token_to_req,
+            metadata.logical_positions,
+            metadata.visible_blocks,
+            metadata.slot_mapping,
+            metadata.k_work_metadata if build_k_work else None,
+            storage_block_size=self.storage_block_size,
+            compress_ratio=self.compress_ratio,
             circular_buffer_size=(
                 self.kv_cache_spec.block_size if self.is_circular_buffer else 0
             ),
-            k_work_metadata_buffer=metadata.k_work_metadata if build_k_work else None,
             request_capacity=self.request_capacity if build_k_work else None,
         )
 

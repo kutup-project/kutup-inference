@@ -1,23 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""AMD ROCm QSA owner with Triton kernels."""
+"""AMD ROCm QSA owner with Triton and native Octave HIP kernels."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
-from typing import ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
-import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
@@ -41,9 +38,9 @@ from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImplBase,
     AttentionType,
-    CommonAttentionMetadata,
     MultipleOf,
 )
+from vllm.v1.attention.backends.rocm_octave_attn import _on_rdna4
 from vllm.v1.attention.ops import rocm_octave
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
@@ -56,17 +53,49 @@ from vllm.v1.worker.workspace import (
     is_workspace_manager_initialized,
 )
 
+if TYPE_CHECKING:
+    from vllm.v1.attention.ops.rocm_octave_rdna4.hip import HipOctave
+
 from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .qsa_indexer import QSAIndexer
 
-logger = init_logger(__name__)
+
+def _rdna4_sparse_wmma_geometry(
+    head_size: int, rope_dim: int, num_heads: int, num_kv_heads: int
+) -> bool:
+    return (
+        (head_size, rope_dim) == (256, 64)
+        and num_heads % num_kv_heads == 0
+        and 8 <= num_heads // num_kv_heads <= 16
+    )
 
 
-def _octave_mid_o_capacity(vllm_config: VllmConfig) -> int:
+def _rdna4_sparse_splits(num_q: int, max_splits: int) -> int:
+    """Trade split parallelism for fewer merges as the query grid grows."""
+    if num_q <= 2:
+        limit = 64
+    elif num_q <= 8:
+        limit = 32
+    elif num_q <= 16:
+        limit = 8
+    elif num_q <= 32:
+        limit = 4
+    elif num_q <= 256:
+        limit = 2
+    else:
+        limit = 1
+    return max(1, min(limit, max_splits))
+
+
+def _octave_mid_o_capacity(vllm_config: VllmConfig, *, wmma: bool = False) -> int:
     """Query rows times splits the Octave split-KV partials hold: every split
     up to the cudagraph capture size, and one split per row of a full chunk."""
+    if wmma:
+        # The largest split grid above is 256 queries × two partials.
+        # Larger query batches write directly to the output.
+        return 512
     capture = vllm_config.compilation_config.max_cudagraph_capture_size or 4
     return max(
         capture * vllm_config.attention_config.tq_max_kv_splits_for_cuda_graph,
@@ -79,14 +108,6 @@ def _octave_mid_o_capacity(vllm_config: VllmConfig) -> int:
 # kernels keep the last 64 and the first 4 selected positions exact.
 _OCTAVE_WINDOW_ENTRIES = 16384
 _OCTAVE_SINK_ENTRIES = 2048
-
-
-@dataclass
-class Qwen4ExpROCmQSAMetadata(Qwen4ExpQSAMetadata):
-    # Host query starts and sequence lengths of the batch's requests (exact for
-    # prefill rows), for the FlyDSL prefill's per-request layout.
-    query_start_loc_cpu: list[int] | None = None
-    seq_lens_cpu: list[int] | None = None
 
 
 class Qwen4ExpROCmQSAMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
@@ -106,32 +127,29 @@ class Qwen4ExpROCmQSAMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
             num_heads = vllm_config.model_config.get_num_attention_heads(
                 vllm_config.parallel_config
             )
+            rdna4 = _on_rdna4()
+            wmma = rdna4 and _rdna4_sparse_wmma_geometry(
+                kv_cache_spec.head_size,
+                rocm_octave.registered_rope_dim(kv_cache_spec.head_size),
+                num_heads,
+                kv_cache_spec.num_kv_heads,
+            )
             numel = (
-                _octave_mid_o_capacity(vllm_config)
+                _octave_mid_o_capacity(vllm_config, wmma=wmma)
                 * num_heads
                 * (kv_cache_spec.head_size + 2)
             )
-            current_workspace_manager().get_simultaneous(((numel,), torch.float32))
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> Qwen4ExpQSAMetadata:
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
-        if seq_lens is None:
-            return metadata
-        # Host copies of runner CPU tensors: no device sync.
-        num_reqs = common_attn_metadata.num_reqs
-        return Qwen4ExpROCmQSAMetadata(
-            **{f.name: getattr(metadata, f.name) for f in fields(metadata)},
-            query_start_loc_cpu=(
-                common_attn_metadata.query_start_loc_cpu[: num_reqs + 1].tolist()
-            ),
-            seq_lens_cpu=seq_lens[:num_reqs].tolist(),
-        )
+            if rdna4:
+                output_shape = (
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    num_heads,
+                    kv_cache_spec.head_size,
+                )
+                current_workspace_manager().get_simultaneous(
+                    ((numel,), torch.float32), (output_shape, torch.float32)
+                )
+            else:
+                current_workspace_manager().get_simultaneous(((numel,), torch.float32))
 
 
 _OCTAVE_CACHE_DTYPES: tuple[CacheDType, ...] = (
@@ -198,10 +216,7 @@ class Qwen4ExpQSABackend(AttentionBackend):
 
 
 class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
-    """Run paged sparse GQA with the QSA Triton kernel."""
-
-    _host_lens_checked: ClassVar[bool] = False
-    _flydsl_prefill_warm = False
+    """Run paged sparse GQA with Triton or native Octave HIP kernels."""
 
     def __init__(
         self,
@@ -226,19 +241,40 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.octave_fmt: rocm_octave.OctaveFormat | None = None
+        self._octave_rdna4: HipOctave | None = None
+        self._octave_wmma = False
         if self.kv_cache_dtype in _OCTAVE_CACHE_DTYPES:
-            self.octave_fmt = rocm_octave.OctaveFormat.from_cache_dtype(
-                self.kv_cache_dtype,
-                self.head_size,
-                rocm_octave.registered_rope_dim(self.head_size),
-            )
+            rope_dim = rocm_octave.registered_rope_dim(self.head_size)
+            if _on_rdna4():
+                from vllm.v1.attention.ops.rocm_octave_rdna4.hip import (
+                    get_geometry_engine,
+                )
+
+                arch = torch.cuda.get_device_properties(
+                    torch.accelerator.current_device_index()
+                ).gcnArchName.split(":")[0]
+                self._octave_rdna4 = get_geometry_engine(self.head_size, rope_dim, arch)
+                self._octave_wmma = _rdna4_sparse_wmma_geometry(
+                    self.head_size, rope_dim, self.num_heads, self.num_kv_heads
+                )
+                self.octave_fmt = self._octave_rdna4.layout(self.kv_cache_dtype)
+            else:
+                self.octave_fmt = rocm_octave.OctaveFormat.from_cache_dtype(
+                    self.kv_cache_dtype, self.head_size, rope_dim
+                )
             self._octave_signs: torch.Tensor | None = None
             self._octave_mid_o: torch.Tensor | None = None
+            self._octave_output: torch.Tensor | None = None
             vllm_config = get_current_vllm_config()
+            self._octave_max_tokens = (
+                vllm_config.scheduler_config.max_num_batched_tokens
+            )
             self._octave_splits = (
                 vllm_config.attention_config.tq_max_kv_splits_for_cuda_graph
             )
-            self._octave_capacity = _octave_mid_o_capacity(vllm_config)
+            self._octave_capacity = _octave_mid_o_capacity(
+                vllm_config, wmma=self._octave_wmma
+            )
             self._octave_positions: torch.Tensor | None = None
             device = torch.device("cuda", torch.accelerator.current_device_index())
             dtype = vllm_config.model_config.dtype
@@ -254,19 +290,33 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             self._wtab, self._wtags, self._wlocks = table(_OCTAVE_WINDOW_ENTRIES)
             self._stab, self._stags, self._slocks = table(_OCTAVE_SINK_ENTRIES)
 
+    def _octave_sign_bits(self, device: torch.device) -> torch.Tensor:
+        assert self.octave_fmt is not None
+        if self._octave_signs is None or self._octave_signs.device != device:
+            self._octave_signs = rocm_octave.sign_bits(self.octave_fmt.head_size).to(
+                device
+            )
+        return self._octave_signs
+
     def _octave_buffers(
         self, num_q: int, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        """Sign bits and split-KV partials, from the workspace every layer
-        shares (without one, a buffer allocated once, since captured graphs
-        hold its address). Larger batches use fewer splits so they fit."""
-        if self._octave_signs is None or self._octave_signs.device != device:
-            self._octave_signs = rocm_octave.sign_bits(self.head_size).to(device)
+    ) -> tuple[torch.Tensor | None, int, torch.Tensor | None]:
+        """Use stable shared workspace for split partials and FP32 output."""
         capacity = self._octave_capacity
-        splits = max(2, min(self._octave_splits, capacity // max(num_q, 1)))
+        splits = (
+            _rdna4_sparse_splits(num_q, self._octave_splits)
+            if self._octave_wmma
+            else max(2, min(self._octave_splits, capacity // max(num_q, 1)))
+        )
         row = self.head_size + 2
         numel = capacity * self.num_heads * row
-        if is_workspace_manager_initialized():
+        output = None
+        if is_workspace_manager_initialized() and self._octave_rdna4 is not None:
+            buf, output = current_workspace_manager().get_simultaneous(
+                ((numel,), torch.float32),
+                ((num_q, self.num_heads, self.head_size), torch.float32),
+            )
+        elif is_workspace_manager_initialized():
             (buf,) = current_workspace_manager().get_simultaneous(
                 ((numel,), torch.float32)
             )
@@ -276,12 +326,24 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                     numel, dtype=torch.float32, device=device
                 )
             buf = self._octave_mid_o
-        mid_o = buf[: num_q * self.num_heads * splits * row]
-        return (
-            self._octave_signs,
-            mid_o.view(num_q, self.num_heads, splits, row),
-            splits,
+            if self._octave_rdna4 is not None:
+                if self._octave_output is None:
+                    self._octave_output = torch.empty(
+                        self._octave_max_tokens,
+                        self.num_heads,
+                        self.head_size,
+                        dtype=torch.float32,
+                        device=device,
+                    )
+                output = self._octave_output[:num_q]
+        mid_o = (
+            buf[: num_q * self.num_heads * splits * row].view(
+                num_q, self.num_heads, splits, row
+            )
+            if splits > 1
+            else None
         )
+        return mid_o, splits, output
 
     def do_kv_cache_update(
         self,
@@ -290,6 +352,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         value: torch.Tensor,
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
+        *,
+        positions: torch.Tensor | None = None,
     ) -> None:
         """Store BF16 K/V directly or use the existing Octave cache writer."""
         if self.octave_fmt is None:
@@ -310,18 +374,27 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         n = slot_mapping.shape[0]
         if n == 0:
             return
-        signs, _, _ = self._octave_buffers(1, key.device)
-        torch.ops._C.octave_cache_store(
-            key[:n],
-            value[:n],
-            kv_cache,
-            slot_mapping,
-            signs,
-            signs,
-            self.octave_fmt.kernel_code,
-        )
+        if positions is not None:
+            self._octave_positions = positions[:n].to(torch.int32)
+        signs = self._octave_sign_bits(key.device)
+        if self._octave_rdna4 is not None:
+            self._octave_rdna4.store(
+                key[:n], value[:n], kv_cache, slot_mapping, signs, self.kv_cache_dtype
+            )
+            window_store = self._octave_rdna4.window_store
+        else:
+            torch.ops._C.octave_cache_store(
+                key[:n],
+                value[:n],
+                kv_cache,
+                slot_mapping,
+                signs,
+                signs,
+                self.octave_fmt.kernel_code,
+            )
+            window_store = torch.ops._C.octave_window_store
         assert self._octave_positions is not None
-        torch.ops._C.octave_window_store(
+        window_store(
             key[:n],
             value[:n],
             slot_mapping,
@@ -343,12 +416,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         output: torch.Tensor,
         *,
         token_to_req: torch.Tensor,
-        indexer_metadata: QSAIndexerMetadata | None = None,
     ) -> torch.Tensor:
-        """Run sparse attention over the owner's indexer-selected K/V rows.
-
-        With an FP8 or BF16 cache, prefill rows run amd-kernels' FlyDSL QSA
-        sparse prefill when it takes them."""
+        """Run sparse attention over the owner's indexer-selected K/V rows."""
         num_tokens = attn_metadata.num_actual_tokens
         output.zero_()
         if num_tokens == 0:
@@ -361,7 +430,31 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         token_to_req = token_to_req[:num_tokens]
         if self.octave_fmt is not None:
             assert self._octave_positions is not None
-            signs, mid_o, splits = self._octave_buffers(num_tokens, query.device)
+            signs = self._octave_sign_bits(query.device)
+            mid_o, splits, fp32_output = self._octave_buffers(num_tokens, query.device)
+            if self._octave_rdna4 is not None:
+                assert fp32_output is not None
+                self._octave_rdna4.decode_sparse(
+                    query[:num_tokens],
+                    kv_cache,
+                    attn_metadata.block_table,
+                    token_to_req,
+                    logical_indices,
+                    signs,
+                    self.kv_cache_dtype,
+                    positions=self._octave_positions[:num_tokens],
+                    wtab=self._wtab,
+                    wtags=self._wtags,
+                    stab=self._stab,
+                    stags=self._stags,
+                    scale=self.scale,
+                    splits=splits,
+                    out=fp32_output,
+                    scratch=mid_o,
+                )
+                output[:num_tokens].copy_(fp32_output)
+                return output
+            assert mid_o is not None
             torch.ops._C.octave_decode_sparse(
                 output[:num_tokens],
                 query[:num_tokens],
@@ -395,9 +488,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             value_cache = value_cache.view(fp8_dtype)
         if query.dtype != torch.bfloat16:
             raise NotImplementedError("Qwen4Exp QSA requires BF16 queries")
-        has_nonunit_kv_scale = (
-            key_cache.dtype != torch.bfloat16
-            and (layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0)
+        has_nonunit_kv_scale = key_cache.dtype != torch.bfloat16 and (
+            layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0
         )
         if has_nonunit_kv_scale:
             # --- radiance: native gfx1201 QSA supports calibrated FP8 k_scale / v_scale ---
@@ -417,211 +509,18 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
 
         from .ops.qsa import qsa_sparse_paged_attention
 
-        num_row_tokens = num_tokens
-        self._warm_flydsl_prefill(query, kv_cache, logical_indices)
-        flydsl_prefill = (
-            not has_nonunit_kv_scale
-            and indexer_metadata is not None
-            and indexer_metadata.num_prefill_tokens > 0
-            and _akr_prefill_serves(
-                query[indexer_metadata.num_decode_tokens : num_tokens],
-                kv_cache,
-                logical_indices[indexer_metadata.num_decode_tokens : num_tokens],
-            )
+        qsa_sparse_paged_attention(
+            query[:num_tokens],
+            key_cache,
+            value_cache,
+            logical_indices,
+            attn_metadata.block_table,
+            token_to_req,
+            output[:num_tokens],
+            k_scale=layer._k_scale_float,
+            v_scale=layer._v_scale_float,
         )
-        if flydsl_prefill:
-            assert indexer_metadata is not None
-            num_row_tokens = indexer_metadata.num_decode_tokens
-        if (
-            not has_nonunit_kv_scale
-            and num_row_tokens
-            and _akr_decode_serves(
-                query[:num_row_tokens], kv_cache, logical_indices[:num_row_tokens]
-            )
-        ):
-            from amd_kernels.attention import qsa_sparse_decode_paged
-
-            qsa_sparse_decode_paged(
-                query[:num_row_tokens],
-                kv_cache,
-                logical_indices[:num_row_tokens],
-                attn_metadata.block_table,
-                token_to_req[:num_row_tokens],
-                softmax_scale=self.scale,
-                out=output[:num_row_tokens],
-            )
-        elif num_row_tokens:
-            qsa_sparse_paged_attention(
-                query[:num_row_tokens],
-                key_cache,
-                value_cache,
-                logical_indices[:num_row_tokens],
-                attn_metadata.block_table,
-                token_to_req[:num_row_tokens],
-                output[:num_row_tokens],
-                k_scale=layer._k_scale_float,
-                v_scale=layer._v_scale_float,
-            )
-        if flydsl_prefill:
-            assert indexer_metadata is not None
-            self._flydsl_prefill(
-                query[num_row_tokens:num_tokens],
-                kv_cache,
-                logical_indices[num_row_tokens:num_tokens],
-                attn_metadata,
-                indexer_metadata,
-                output[num_row_tokens:num_tokens],
-            )
         return output
-
-    def _warm_flydsl_prefill(
-        self,
-        query: torch.Tensor,
-        kv_cache: torch.Tensor,
-        logical_indices: torch.Tensor,
-    ) -> None:
-        """Compile amd-kernels' QSA prefill kernels for this cache on the first
-        eager call that has one (a warm-up step before graph capture), so the
-        first prefill does not compile them; the cache's pool rows and row
-        stride are part of their compile keys."""
-        if (
-            self._flydsl_prefill_warm
-            or not kv_cache.numel()
-            or torch.cuda.is_current_stream_capturing()
-        ):
-            return
-        self._flydsl_prefill_warm = True
-        rows = max(_AKR_PREFILL_MIN_ROWS, query.shape[0])
-        if not _akr_prefill_serves(
-            query.new_empty(rows, *query.shape[1:]),
-            kv_cache,
-            logical_indices.new_empty(rows, logical_indices.shape[1]),
-        ):
-            return
-        from amd_kernels.attention import warmup_qsa_sparse_prefill_paged
-
-        warmup_qsa_sparse_prefill_paged(
-            kv_cache, query.shape[1], logical_indices.shape[1]
-        )
-
-    def _flydsl_prefill(
-        self,
-        query: torch.Tensor,
-        kv_cache: torch.Tensor,
-        logical_indices: torch.Tensor,
-        attn_metadata: Qwen4ExpQSAMetadata,
-        md: QSAIndexerMetadata,
-        output: torch.Tensor,
-    ) -> None:
-        """Prefill rows (request-major, after the decodes) through amd-kernels'
-        QSA sparse prefill, reading the paged FP8 or BF16 cache in place."""
-        from amd_kernels.attention import qsa_sparse_prefill_paged
-
-        nd, npf = md.num_decodes, md.num_prefills
-        if isinstance(attn_metadata, Qwen4ExpROCmQSAMetadata):
-            assert attn_metadata.query_start_loc_cpu is not None
-            assert attn_metadata.seq_lens_cpu is not None
-            starts = attn_metadata.query_start_loc_cpu[nd : nd + npf + 1]
-            seq_lens = attn_metadata.seq_lens_cpu[nd : nd + npf]
-            if not Qwen4ExpQSAImpl._host_lens_checked:
-                # Once per process: the host lengths match the device metadata.
-                Qwen4ExpQSAImpl._host_lens_checked = True
-                assert starts == md.query_start_loc[nd : nd + npf + 1].tolist()
-                assert seq_lens == md.seq_lens[nd : nd + npf].tolist()
-        else:
-            # No host lengths (e.g. a drafter batch): one sync.
-            starts = md.query_start_loc[nd : nd + npf + 1].tolist()
-            seq_lens = md.seq_lens[nd : nd + npf].tolist()
-        query_lens = tuple(b - a for a, b in zip(starts, starts[1:]))
-        prefix_lens = tuple(s - q for s, q in zip(seq_lens, query_lens))
-        rows = sum(query_lens)
-        slots = _qsa_context_slots(
-            md, attn_metadata.block_table, kv_cache, sum(seq_lens)
-        )
-        qsa_sparse_prefill_paged(
-            query[:rows],
-            kv_cache,
-            logical_indices[:rows].contiguous(),
-            slots,
-            query_lens=query_lens,
-            prefix_lens=prefix_lens,
-            softmax_scale=self.scale,
-            out=output[:rows],
-        )
-
-
-# The paged QSA prefill entry's smallest row count (its blocker declines fewer).
-_AKR_PREFILL_MIN_ROWS = 768
-
-
-def _akr_prefill_serves(
-    query: torch.Tensor, kv_cache: torch.Tensor, logical_indices: torch.Tensor
-) -> bool:
-    """Whether amd-kernels' QSA sparse prefill takes these prefill rows (package
-    installed, FP8 or BF16 cache, its blocker); a declined layout is logged
-    once, a row count below its range is expected. BF16 caches stay on Triton
-    under VLLM_BATCH_INVARIANT: the BF16 kernel routes its tiles by the whole
-    call."""
-    if kv_cache.dtype == torch.bfloat16:
-        if envs.VLLM_BATCH_INVARIANT:
-            return False
-    elif kv_cache.dtype != torch.uint8:
-        return False
-    try:
-        from amd_kernels.attention import qsa_sparse_prefill_paged_blocker
-    except ImportError:
-        return False
-    reason = qsa_sparse_prefill_paged_blocker(query, kv_cache, logical_indices)
-    if reason is None:
-        return True
-    if "rows" not in reason:
-        logger.warning_once("amd-kernels QSA sparse prefill declined: %s", reason)
-    return False
-
-
-def _akr_decode_serves(
-    query: torch.Tensor, kv_cache: torch.Tensor, logical_indices: torch.Tensor
-) -> bool:
-    """Whether amd-kernels' QSA sparse decode takes these rows (package
-    installed, contiguous rows, its blocker); a declined layout is logged once."""
-    if not query.is_contiguous():
-        return False
-    try:
-        from amd_kernels.attention import qsa_sparse_decode_paged_blocker
-    except ImportError:
-        return False
-    reason = qsa_sparse_decode_paged_blocker(query, kv_cache, logical_indices)
-    if reason is not None:
-        logger.warning_once("amd-kernels QSA sparse decode declined: %s", reason)
-    return reason is None
-
-
-# The prefill slot table of the last batch: the QSA layers of one step share it.
-_slot_cache: tuple[tuple, torch.Tensor] | None = None
-
-
-def _qsa_context_slots(
-    md: QSAIndexerMetadata,
-    block_table: torch.Tensor,
-    kv_cache: torch.Tensor,
-    total: int,
-) -> torch.Tensor:
-    """amd-kernels' slot table of the prefill requests' context tokens, built
-    once per step (no host sync)."""
-    from amd_kernels.attention import qsa_paged_kv_slots
-
-    global _slot_cache
-    key = (md, block_table, total, kv_cache.shape, kv_cache.stride())
-    if _slot_cache is not None:
-        cached, slots = _slot_cache
-        if all(a is b for a, b in zip(cached[:2], key[:2])) and cached[2:] == key[2:]:
-            return slots
-    nd, npf = md.num_decodes, md.num_prefills
-    slots = qsa_paged_kv_slots(
-        block_table[nd : nd + npf], md.seq_lens[nd : nd + npf], total, kv_cache
-    )
-    _slot_cache = (key, slots)
-    return slots
 
 
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
@@ -781,23 +680,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     def process_weights_after_loading(self) -> None:
         self._k_scale_float = self._k_scale.item()
         self._v_scale_float = self._v_scale.item()
-        if self.kv_cache_dtype in ("fp8", "fp8_e4m3") and self.head_dim == 256:
-            try:
-                from amd_kernels.attention import warmup_qsa_sparse_decode_paged
-                from amd_kernels.routes import available
-            except ImportError:
-                return
-            if available():
-                # Compile every split variant now: none may compile in a graph
-                # capture (batches from 128 rows take one split).
-                warmup_qsa_sparse_decode_paged(
-                    self.num_heads,
-                    self.num_kv_heads,
-                    self.indexer.output_width,
-                    256,
-                    torch.device("cuda", torch.accelerator.current_device_index()),
-                    self.scaling,
-                )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
@@ -860,15 +742,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         impl = self.impl
         if main_outputs is None:
             assert key is not None and value is not None
-            if impl.octave_fmt is not None:
-                flat = positions[0] if positions.dim() == 2 else positions
-                impl._octave_positions = flat.to(torch.int32)
+            # Shadow rows use the same logical positions as the selected KV
+            # indices. Multimodal RoPE coordinates can differ from them.
             impl.do_kv_cache_update(
                 self,
                 key,
                 value,
                 self.kv_cache,
                 main_metadata.slot_mapping,
+                positions=indexer_metadata.logical_positions,
             )
         else:
             query, _ = main_outputs
@@ -884,56 +766,42 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             main_metadata,
             output,
             token_to_req=indexer_metadata.token_to_req,
-            indexer_metadata=indexer_metadata,
         )
-
-    def attend_gated(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The fused-prepare path up to the output gate: (attention output, gate
-        logits), both [tokens, heads * head_dim]; forward applies
-        o_proj(output * sigmoid(gate))."""
-        assert self.use_fused_qsa_prepare
-        qkv, _ = self.qkv_proj(hidden_states)
-        num_tokens = hidden_states.shape[0]
-        encoded_layer_name = _encode_layer_name(self.layer_name)
-        # Norm/RoPE/gate and the K/V cache write happen inside the op.
-        attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
-        gate = torch.empty_like(attn_output)
-        if current_platform.opaque_attention_op():
-            torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
-                hidden_states,
-                positions,
-                qkv,
-                attn_output,
-                gate,
-                encoded_layer_name,
-            )
-        else:
-            qwen4_exp_qsa_prepare_with_output(
-                hidden_states,
-                positions,
-                qkv,
-                attn_output,
-                gate,
-                encoded_layer_name,
-            )
-        return attn_output.view(num_tokens, -1), gate.view(num_tokens, -1)
 
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        if self.use_fused_qsa_prepare:
-            flat_output, gate = self.attend_gated(positions, hidden_states)
-            output, _ = self.o_proj(flat_output * torch.sigmoid(gate))
-            return output
         qkv, _ = self.qkv_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
         encoded_layer_name = _encode_layer_name(self.layer_name)
+        if self.use_fused_qsa_prepare:
+            # Norm/RoPE/gate and the K/V cache write happen inside the op.
+            attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
+            gate = torch.empty_like(attn_output)
+            if current_platform.opaque_attention_op():
+                torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
+                    hidden_states,
+                    positions,
+                    qkv,
+                    attn_output,
+                    gate,
+                    encoded_layer_name,
+                )
+            else:
+                qwen4_exp_qsa_prepare_with_output(
+                    hidden_states,
+                    positions,
+                    qkv,
+                    attn_output,
+                    gate,
+                    encoded_layer_name,
+                )
+            flat_output = attn_output.view(num_tokens, -1)
+            flat_output = flat_output * torch.sigmoid(gate.view(num_tokens, -1))
+            output, _ = self.o_proj(flat_output)
+            return output
 
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         query = q.view(num_tokens, self.num_heads, self.head_dim)

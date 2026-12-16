@@ -53,14 +53,13 @@ if [ ! -d "$R4D_SRC" ]; then
   mv "$tmp" "$R4D_SRC"
 fi
 
-# Extract gfx1201-enabled vLLM _C*.so from vllm-openai-rocm:nightly once if missing
-if [ ! -f "$GFX1201_SO/_C.abi3.so" ]; then
+# Extract gfx1201-enabled vLLM _C*.so only if the base image omits gfx1201 (e.g. legacy :qwen4 dev tag)
+mkdir -p "$GFX1201_SO"
+if [[ "$IMAGE" == *:qwen4 ]] && [ ! -f "$GFX1201_SO/_C.abi3.so" ]; then
   if [ -n "$GFX1201_SO_FROM" ] && [ -f "$GFX1201_SO_FROM/_C.abi3.so" ]; then
-    mkdir -p "$GFX1201_SO"
     cp "$GFX1201_SO_FROM"/*.so "$GFX1201_SO/"
   else
     echo "[radiance-qwen4] extracting gfx1201 _C*.so from $NIGHTLY_SO_IMAGE into $GFX1201_SO" >&2
-    mkdir -p "$GFX1201_SO"
     docker run --rm --entrypoint bash -v "$GFX1201_SO:/out" "$NIGHTLY_SO_IMAGE" -c \
       'cp /usr/local/lib/python3.14/dist-packages/vllm/{_C.abi3.so,_C_stable_libtorch.abi3.so,_moe_C_stable_libtorch.abi3.so,_rocm_C.abi3.so} /out/'
   fi

@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import ctypes
 import dataclasses
 import functools
 import importlib
 import itertools
+import logging
 import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+import regex as re
 import torch
 import torch.distributed as dist
 from torch._ops import OpOverload
@@ -192,6 +195,51 @@ def _promote_torch_hip_runtime() -> None:
             runtime_path,
             err,
         )
+
+
+class _AiterUntunedGemmShapes(logging.Filter):
+    """Collects the GEMM shapes AITER dispatches without a tuned config.
+
+    Parses AITER's INFO "not found tuned config" lines and passes them through
+    unchanged, so nothing is collected if AITER_LOG_LEVEL is above INFO. M is
+    left out of the key, as newer AITER logs a miss only once per N/K.
+    """
+
+    _MISS = re.compile(
+        r"shape is (?P<shape>.+?),? not found (?:tuned|usable exact/padded-M) "
+        r"config(?: on .+?)? in (?P<cfg>\S+?),? will use default config"
+    )
+    _M = re.compile(r"\bM:\s*\d+,?\s*")
+
+    def __init__(self) -> None:
+        super().__init__()
+        # config file -> shapes without M
+        self.shapes: dict[str, set[str]] = {}
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Never let a parse failure break AITER's own logging.
+        with contextlib.suppress(Exception):
+            if m := self._MISS.search(record.getMessage()):
+                shape = self._M.sub("", m["shape"])
+                seen = self.shapes.setdefault(m["cfg"], set())
+                if shape not in seen:
+                    seen.add(shape)
+                    logger.debug("AITER untuned GEMM: %s in %s", shape, m["cfg"])
+        return True
+
+    def log_summary(self) -> None:
+        if not self.shapes:
+            return
+        logger.warning(
+            "AITER has no tuned config for %d GEMM shapes (N, K) dispatched "
+            "during startup (%s); they run AITER's default kernels, which can be "
+            "much slower. Set VLLM_LOGGING_LEVEL=DEBUG to list them.",
+            sum(len(shapes) for shapes in self.shapes.values()),
+            "; ".join(f"{len(v)} in {cfg}" for cfg, v in self.shapes.items()),
+        )
+
+
+_AITER_UNTUNED_GEMM_SHAPES = _AiterUntunedGemmShapes()
 
 
 def _maybe_promote_torch_hip_runtime() -> None:
@@ -920,6 +968,42 @@ def _rocm_aiter_w8a8_gemm_fake(
     n = B.shape[0]
     Y = torch.empty(m, n, dtype=output_dtype, device=A.device)
     return Y
+
+
+def _rocm_aiter_triton_mxfp8_gemm_impl(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import gemm_afp8wfp8
+
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        MXFP8_BLOCK_SIZE,
+    )
+
+    return gemm_afp8wfp8(
+        x_q,
+        weight,
+        x_scale,
+        weight_scale,
+        x_scale_group_size=MXFP8_BLOCK_SIZE,
+        w_scale_group_size=(1, MXFP8_BLOCK_SIZE),
+        dtype=out_dtype,
+    )
+
+
+def _rocm_aiter_triton_mxfp8_gemm_fake(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return torch.empty(
+        x_q.shape[0], weight.shape[0], dtype=out_dtype, device=x_q.device
+    )
 
 
 def _rocm_aiter_mxfp4_gemm_dynamic_quant_impl(
@@ -2274,9 +2358,6 @@ _GFX950_C4A_AITER_MAX_COMPRESSED_SEQ_LEN = 64 * 1024
 _GFX950_C4A_NATIVE_MAX_ROWS = 256
 _GFX950_DSV4_NATIVE_MAX_COLUMNS = 1024 * 1024
 _GFX950_DSA_AITER_MIN_PREFILL_SEQ_LEN = 32 * 1024
-# amd-aiter versions whose private fused GDN prefill launch (compile + run with
-# positional operands) rocm_aiter_ops.gdn_fused_prefill reproduces.
-_GDN_FUSED_PREFILL_AITER_VERSIONS = ("0.1.29.post1",)
 
 
 def _flat_sigmoid_bias_topk_is_profitable(
@@ -2485,6 +2566,11 @@ class rocm_aiter_ops:
             "situ": getattr(ActivationType, "Situv2", None),
         }
         return mapping.get(name)
+
+    @staticmethod
+    def log_untuned_gemm_shapes() -> None:
+        """Warn about the GEMM shapes AITER ran without a tuned config."""
+        _AITER_UNTUNED_GEMM_SHAPES.log_summary()
 
     @classmethod
     @if_aiter_supported
@@ -2993,21 +3079,6 @@ class rocm_aiter_ops:
 
         return cls._AITER_ENABLED and get_cdna_version() in (3, 4)
 
-    @classmethod
-    def is_hc_fused_enabled(cls) -> bool:
-        """Whether the fused HyperConnection kernels of amd-kernels
-        (`amd_kernels.norm.hc_mix`) are used: gfx950 with the package
-        installed."""
-        from vllm.platforms.rocm import get_cdna_version
-
-        if not (cls._AITER_ENABLED and get_cdna_version() == 4):
-            return False
-        try:
-            from amd_kernels import norm
-        except ImportError:
-            return False
-        return norm.available()
-
     # Decode graphs pad to 1, 2, 4 or 8 tokens. On MI355X and MI325X the
     # two-stage kernels beat the Triton chain up to 4 tokens and lose to it at 8.
     _HC_TWO_STAGE_MAX_TOKENS = 4
@@ -3171,23 +3242,18 @@ class rocm_aiter_ops:
         cu_seqlens: torch.Tensor | None,
         aiter_prefill_metadata: object | None,
         use_qk_l2norm_in_kernel: bool,
-        o: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run GDN prefill through AITER's VK path with the FlyDSL kernels.
 
         Every argument AITER takes is named here rather than forwarded as
         `**kwargs`, so a rename or reordering on the AITER side fails at this
-        call instead of silently binding to the wrong parameter. `o`, if given,
-        is a contiguous `[1, T, H, V]` buffer the output stage writes in place.
+        call instead of silently binding to the wrong parameter.
         """
         from aiter.ops.flydsl.linear_attention_prefill_kernels import (
             gdn_prepare_flydsl_supported,
         )
         from aiter.ops.triton.gated_delta_net import chunk_gated_delta_rule_opt_vk
 
-        assert o is None or (
-            o.is_contiguous() and o.shape == v.shape and o.dtype == v.dtype
-        )
         if cu_seqlens is not None and aiter_prefill_metadata is None:
             raise RuntimeError(
                 "AITER FlyDSL GDN prefill requires reusable varlen prefill metadata."
@@ -3218,104 +3284,6 @@ class rocm_aiter_ops:
             # the pool; there is correspondingly nothing to update in place.
             inplace_final_state=False,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            o=o,
-        )
-
-    @staticmethod
-    @functools.cache
-    def gdn_fused_prefill_unavailable_reason() -> str | None:
-        """Why `gdn_fused_prefill` cannot run with this AITER, or None."""
-        from importlib.metadata import PackageNotFoundError, version
-
-        try:
-            from aiter.ops.flydsl import gdn_fused_prefill  # noqa: F401
-        except ImportError:
-            return "this AITER has no aiter.ops.flydsl.gdn_fused_prefill"
-        try:
-            aiter_version = version("amd-aiter")
-        except PackageNotFoundError:
-            aiter_version = "of unknown version"
-        # gdn_fused_prefill launches AITER's private compile/run entry points
-        # with positional operands (the public entry point cannot write into
-        # vLLM's buffer). A changed operand list would bind silently, so only
-        # versions with the checked launch are used.
-        if aiter_version not in _GDN_FUSED_PREFILL_AITER_VERSIONS:
-            return (
-                f"AITER {aiter_version} is not one of the versions its private "
-                f"launch was checked against ({_GDN_FUSED_PREFILL_AITER_VERSIONS})"
-            )
-        return None
-
-    @classmethod
-    def gdn_fused_prefill(
-        cls,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        ssm_states: torch.Tensor,
-        cache_indices: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        o: torch.Tensor,
-    ) -> None:
-        """Run GDN prefill as AITER's single fused FlyDSL kernel (gfx950),
-        writing the output into the contiguous `o` of v's shape.
-
-        AITER's `gdn_fused_prefill_fwd` contract otherwise: q/k un-normalized
-        (the kernel applies the l2norm), a contiguous bf16 `[slots, H, V, K]`
-        pool whose rows named by `cache_indices` are read as initial states
-        and overwritten with the final ones. Callers check
-        `gdn_fused_prefill_unavailable_reason` first.
-        """
-        from aiter.ops.flydsl import gdn_fused_prefill as fused
-
-        if not fused.gdn_fused_prefill_supported(q, k, v, g, beta, ssm_states):
-            raise RuntimeError(
-                "AITER fused GDN prefill does not support the runtime input "
-                "shape, dtype, layout or device."
-            )
-        assert o.is_contiguous() and o.shape == v.shape and o.dtype == v.dtype
-        num_seqs = cu_seqlens.numel() - 1
-        if num_seqs == 0:
-            return
-        # gdn_fused_prefill_fwd always allocates its output. This is its launch
-        # (amd-aiter 0.1.29.post1, see _GDN_FUSED_PREFILL_AITER_VERSIONS) with
-        # `o` as the output buffer.
-        num_heads, head_k_dim = v.shape[2], q.shape[3]
-        exe = fused.compile_gdn_fused_prefill(
-            H=num_heads,
-            Hg=q.shape[2],
-            BV=fused._pick_bv(num_seqs, num_heads, q.device),
-            HAS_TRACK=False,
-            HAS_INIT_FLAG=False,
-            scale=head_k_dim**-0.5,
-        )
-        idx = cache_indices[:num_seqs].to(torch.int32).contiguous()
-        pool = ssm_states.view(-1)
-        fused._run_compiled(
-            exe,
-            fused._flat(q, head_k_dim),
-            fused._flat(k, head_k_dim),
-            fused._flat(v, v.shape[3]),
-            fused._flat(g, 1),
-            fused._flat(beta, 1),
-            cu_seqlens.to(torch.int32).contiguous(),
-            idx,
-            pool,
-            o.view(-1),
-            # Track-state and init-flag operands, unread with both flags off.
-            pool,
-            idx,
-            idx,
-            q.stride(1),
-            k.stride(1),
-            v.stride(1),
-            g.stride(1),
-            beta.stride(1),
-            q.shape[1],
-            num_seqs * num_heads,
-            torch.cuda.current_stream(),
         )
 
     @classmethod
@@ -3621,6 +3589,14 @@ class rocm_aiter_ops:
                 op_name="rocm_aiter_w8a8_gemm",
                 op_func=_rocm_aiter_w8a8_gemm_impl,
                 fake_impl=_rocm_aiter_w8a8_gemm_fake,
+            )
+
+            direct_register_custom_op(
+                op_name="rocm_aiter_triton_mxfp8_gemm",
+                op_func=_rocm_aiter_triton_mxfp8_gemm_impl,
+                mutates_args=[],
+                fake_impl=_rocm_aiter_triton_mxfp8_gemm_fake,
+                dispatch_key=current_platform.dispatch_key,
             )
 
             direct_register_custom_op(
@@ -3963,6 +3939,18 @@ class rocm_aiter_ops:
         output_dtype: torch.dtype = torch.float16,
     ) -> torch.Tensor:
         return torch.ops.vllm.rocm_aiter_w8a8_gemm(A, B, As, Bs, bias, output_dtype)
+
+    @staticmethod
+    def triton_mxfp8_gemm(
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        return torch.ops.vllm.rocm_aiter_triton_mxfp8_gemm(
+            x_q, x_scale, weight, weight_scale, out_dtype
+        )
 
     @staticmethod
     def mxfp4_gemm_dynamic_quant(
@@ -5174,6 +5162,16 @@ class rocm_aiter_ops:
 
     @staticmethod
     @functools.cache
+    def is_triton_gemm_afp8wfp8_tuned(n: int, k: int) -> bool:
+        if not current_platform.is_rocm():
+            return False
+        try:
+            return _triton_gemm_config_is_tuned("GEMM-AFP8WFP8_A32_W1X32", n, k)
+        except (AssertionError, ImportError, FileNotFoundError):
+            return False
+
+    @staticmethod
+    @functools.cache
     def is_triton_gemm_a8w8_tuned(n: int, k: int, max_m: int) -> bool:
         if not current_platform.is_rocm():
             return False
@@ -6311,6 +6309,8 @@ class rocm_aiter_ops:
 
 rocm_aiter_ops.register_ops_once()
 _sync_aiter_situv2_moe_env()
+if current_platform.is_rocm() and IS_AITER_FOUND:
+    logging.getLogger("aiter").addFilter(_AITER_UNTUNED_GEMM_SHAPES)
 # A forked engine or worker process must see the environment it was forked
 # with, as a spawned one would, not the flags read at import.
 os.register_at_fork(after_in_child=rocm_aiter_ops.refresh_env_variables)

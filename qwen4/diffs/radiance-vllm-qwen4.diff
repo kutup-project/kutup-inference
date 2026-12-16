@@ -1,24 +1,21 @@
-diff --git a/base/vllm/_aiter_ops.py b/patched/vllm/_aiter_ops.py
-index 7a9ecdb..2e2556d 100644
---- a/base/vllm/_aiter_ops.py
-+++ b/patched/vllm/_aiter_ops.py
-@@ -219,9 +219,9 @@ def is_aiter_found_and_supported() -> bool:
+--- a/vllm/_aiter_ops.py
++++ b/vllm/_aiter_ops.py
+@@ -267,9 +267,9 @@
      VLLM_ROCM_USE_AITER=0, while preventing unwanted JIT warnings for auto-discovery.
      """
      if current_platform.is_rocm() and IS_AITER_FOUND:
 -        from vllm.platforms.rocm import get_cdna_version
-+        from vllm.platforms.rocm import get_cdna_version, on_gfx12x
- 
+-
 -        return get_cdna_version() > 2
++        from vllm.platforms.rocm import get_cdna_version, on_gfx12x
++
 +        return get_cdna_version() > 2 or on_gfx12x()
      return False
  
  
-diff --git a/base/vllm/compilation/passes/fusion/rocm_aiter_fusion.py b/patched/vllm/compilation/passes/fusion/rocm_aiter_fusion.py
-index f3167af..746c16c 100644
---- a/base/vllm/compilation/passes/fusion/rocm_aiter_fusion.py
-+++ b/patched/vllm/compilation/passes/fusion/rocm_aiter_fusion.py
-@@ -181,6 +181,17 @@ class AiterFusedAddRMSNormDynamicQuantPattern(AiterRMSNormQuantPattern):
+--- a/vllm/compilation/passes/fusion/rocm_aiter_fusion.py
++++ b/vllm/compilation/passes/fusion/rocm_aiter_fusion.py
+@@ -181,6 +181,17 @@
          )
  
  
@@ -36,11 +33,9 @@ index f3167af..746c16c 100644
  class AiterRMSFp8GroupQuantPattern(AiterRMSNormQuantPattern):
      """This pattern fuses aiter rms_norm & group fp8 quant custom
      ops into an aiter rms_norm_group_fp8_quant op.
-diff --git a/base/vllm/config/model.py b/patched/vllm/config/model.py
-index 2894995..a4b708c 100644
---- a/base/vllm/config/model.py
-+++ b/patched/vllm/config/model.py
-@@ -732,6 +732,17 @@ class ModelConfig:
+--- a/vllm/config/model.py
++++ b/vllm/config/model.py
+@@ -731,6 +731,17 @@
          if dict_overrides:
              self._apply_dict_overrides(hf_config, dict_overrides)
          self.hf_text_config = get_hf_text_config(self.hf_config)
@@ -58,12 +53,19 @@ index 2894995..a4b708c 100644
          self.model_arch_config = self.get_model_arch_config()
          self.attention_chunk_size = getattr(
              self.hf_text_config, "attention_chunk_size", None
-diff --git a/base/vllm/model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py b/patched/vllm/model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py
-index a41ca27..ae74112 100644
---- a/base/vllm/model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py
-+++ b/patched/vllm/model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py
-@@ -113,7 +113,7 @@ class Fp8BlockScaledMMLinearKernel(
- 
+@@ -820,6 +831,8 @@
+                 "KimiK31ForConditionalGeneration",
+             ):
+                 self.tokenizer_mode = "kimi_k3"
++            elif arch == "Qwen4MoeForConditionalGeneration":
++                self.tokenizer_mode = "qwen4"
+             elif arch == "HYV4VLForConditionalGeneration":
+                 self.tokenizer_mode = "hy_v4"
+             elif arch == "DeepseekV32ForCausalLM":
+--- a/vllm/model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py
++++ b/vllm/model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py
+@@ -130,7 +130,7 @@
+         assert isinstance(x, torch.Tensor)
          # View input as 2D matrix for fp8 methods
          input_2d = x.view(-1, x.shape[-1])
 -        output_shape = [*x.shape[:-1], weight.shape[0]]
@@ -71,45 +73,9 @@ index a41ca27..ae74112 100644
  
          if self.apply_input_quant:
              q_input, input_scale = self.quant_fp8(
-diff --git a/base/vllm/model_executor/kernels/linear/scaled_mm/pytorch.py b/patched/vllm/model_executor/kernels/linear/scaled_mm/pytorch.py
-index a92e349..574abd7 100644
---- a/base/vllm/model_executor/kernels/linear/scaled_mm/pytorch.py
-+++ b/patched/vllm/model_executor/kernels/linear/scaled_mm/pytorch.py
-@@ -160,6 +160,29 @@ class RowWiseTorchFP8ScaledMMLinearKernel(TorchFP8ScaledMMLinearKernel):
- 
-         return True, None
- 
-+    def apply_weights(
-+        self,
-+        layer: torch.nn.Module,
-+        x: torch.Tensor,
-+        bias: torch.Tensor | None = None,
-+    ) -> torch.Tensor:
-+        # --- radiance: native gfx1201 small-M FP8 W8A16 decode GEMM (M<=64) ---
-+        if isinstance(x, torch.Tensor) and x.dtype == torch.bfloat16:
-+            maybe_out_dtype = self.config.out_dtype
-+            out_dtype = x.dtype if maybe_out_dtype is None else maybe_out_dtype
-+            if out_dtype == torch.bfloat16:
-+                try:
-+                    import radiance_fp8_dispatch as _radiance_fp8
-+                except Exception:
-+                    _radiance_fp8 = None
-+                if _radiance_fp8 is not None and _radiance_fp8.ENABLED:
-+                    w, w_s, _, _ = self._get_layer_params(layer)
-+                    x_2d = x.view(-1, x.shape[-1])
-+                    res = _radiance_fp8.run_fp8_rowwise_linear(x_2d, w, w_s, bias)
-+                    if res is not None:
-+                        return res.view(*x.shape[:-1], w.shape[1])
-+        return super().apply_weights(layer, x, bias)
-+
-     def apply_scaled_mm(
-         self,
-         *,
-diff --git a/base/vllm/model_executor/kernels/linear/scaled_mm/triton.py b/patched/vllm/model_executor/kernels/linear/scaled_mm/triton.py
-index 4fa4c25..c429b24 100644
---- a/base/vllm/model_executor/kernels/linear/scaled_mm/triton.py
-+++ b/patched/vllm/model_executor/kernels/linear/scaled_mm/triton.py
-@@ -189,14 +189,9 @@ class TritonFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+--- a/vllm/model_executor/kernels/linear/scaled_mm/triton.py
++++ b/vllm/model_executor/kernels/linear/scaled_mm/triton.py
+@@ -189,14 +189,9 @@
          As: torch.Tensor,
          Bs: torch.Tensor,
      ) -> torch.Tensor:
@@ -127,11 +93,9 @@ index 4fa4c25..c429b24 100644
  
  
  def _int8_scaled_mm_func(
-diff --git a/base/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py b/patched/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py
-index a697ef8..6fa2b19 100644
---- a/base/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py
-+++ b/patched/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py
-@@ -123,6 +123,9 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
+--- a/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/ocp_mx_emulation_moe.py
+@@ -123,6 +123,9 @@
          self.quantization_emulation = True
  
          self._quant_dtype = activation_quant_dtype(self.ocp_mx_scheme)
@@ -141,7 +105,7 @@ index a697ef8..6fa2b19 100644
  
      @staticmethod
      def is_supported_config(
-@@ -255,6 +258,29 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
+@@ -255,6 +258,29 @@
          assert w2.dtype == torch.uint8
  
          w1_scale, w2_scale = self.w1_scale_val, self.w2_scale_val
@@ -171,24 +135,22 @@ index a697ef8..6fa2b19 100644
          # Dequantizing every local expert writes the whole layer in bf16/fp16
          # on each call. Dequantize only the batch's experts where possible.
          routed = None
-diff --git a/base/vllm/model_executor/layers/mamba/ops/causal_conv1d.py b/patched/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
-index bec2b97..173792f 100644
---- a/base/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
-+++ b/patched/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
-@@ -12,6 +12,12 @@ from vllm.platforms import current_platform
+--- a/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
++++ b/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
+@@ -11,6 +11,12 @@
+ from vllm.platforms import current_platform
  from vllm.triton_utils import tl, triton
  from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
- 
++
 +# RADIANCE: prefill conv1d channel-block width. 256 (the stock value) gives each lane a
 +# 4-byte access and lands at 37% of DRAM bandwidth; 1024 gives a 16-byte access and 82%,
 +# and it also defuses the 2**14-byte row pitch the qkvz split() view hands this kernel.
 +# Bit-identical either way -- the 4-tap accumulation is per channel.
 +_RADIANCE_CONV1D_BLOCKN = 1024
-+
+ 
  
  @triton.jit(do_not_specialize_on_alignment=["num_cache_lines"])
- def _causal_conv1d_fwd_kernel(  # continuous batching
-@@ -759,7 +765,11 @@ def causal_conv1d_fn(
+@@ -759,7 +765,11 @@
          NP2_STATELEN=np2_statelen,
          # launch_cooperative_grid=True
          BLOCK_M=BLOCK_M,
@@ -201,11 +163,9 @@ index bec2b97..173792f 100644
          num_stages=2,
          launch_pdl=current_platform.is_arch_support_pdl(),
      )
-diff --git a/base/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py b/patched/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
-index 6b18482..a4cd130 100644
---- a/base/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
-+++ b/patched/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
-@@ -303,6 +303,15 @@ class CompressedTensorsConfig(QuantizationConfig):
+--- a/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
++++ b/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
+@@ -303,6 +303,15 @@
          if isinstance(layer, LinearBase):
              # collect schemes
              quant_scheme = self.get_scheme(layer=layer, layer_name=prefix)
@@ -221,7 +181,7 @@ index 6b18482..a4cd130 100644
              input_tfms, output_tfms = get_linear_transform_schemes(
                  layer, prefix, self.transform_config, self.packed_modules_mapping
              )
-@@ -941,6 +950,14 @@ class CompressedTensorsConfig(QuantizationConfig):
+@@ -941,6 +950,14 @@
                      "For NVFP4 weights, input quantization must also be NVFP4 "
                      "format, None for NVFP4A16"
                  )
@@ -236,7 +196,7 @@ index 6b18482..a4cd130 100644
              return CompressedTensorsW4A4Fp4()
  
          if self._is_mxfp4_w4a8_fp8(weight_quant, input_quant):
-@@ -1047,6 +1064,14 @@ class CompressedTensorsConfig(QuantizationConfig):
+@@ -1047,6 +1064,14 @@
                          CompressedTensorsW8A8Fp8.get_min_capability(), error=False
                      )
                  if is_fp8_w8a8_supported:
@@ -251,11 +211,9 @@ index 6b18482..a4cd130 100644
                      return CompressedTensorsW8A8Fp8(
                          weight_quant=weight_quant,
                          is_static_input_scheme=(
-diff --git a/base/vllm/model_executor/layers/utils.py b/patched/vllm/model_executor/layers/utils.py
-index 2056c90..373f041 100644
---- a/base/vllm/model_executor/layers/utils.py
-+++ b/patched/vllm/model_executor/layers/utils.py
-@@ -340,6 +340,10 @@ def wvsplitkrc_dispatch(n: int, k: int, m: int, cu_count: int) -> tuple[int, boo
+--- a/vllm/model_executor/layers/utils.py
++++ b/vllm/model_executor/layers/utils.py
+@@ -340,6 +340,10 @@
      fits = N_p2 * m * k_rnd <= 128 * 1024 * 12 and CuNeeded <= cu_count
      return chunkk, fits
  
@@ -266,7 +224,7 @@ index 2056c90..373f041 100644
  
  # On gfx11 a weight row stride that is a multiple of 2048 B makes the multi-row global
  # loads of a GEMM collide on the L2/MALL channel hash. Offsetting the stride by one
-@@ -488,6 +492,13 @@ def rocm_unquantized_gemm_impl(
+@@ -488,6 +492,13 @@
          return linear_batch_invariant(x, weight, bias)
  
      from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4
@@ -280,11 +238,9 @@ index 2056c90..373f041 100644
  
      n = x.numel() // x.size(-1)
      m = weight.shape[0]
-diff --git a/base/vllm/model_executor/layers/vocab_parallel_embedding.py b/patched/vllm/model_executor/layers/vocab_parallel_embedding.py
-index 3cdd289..8b4ce6d 100644
---- a/base/vllm/model_executor/layers/vocab_parallel_embedding.py
-+++ b/patched/vllm/model_executor/layers/vocab_parallel_embedding.py
-@@ -285,6 +285,17 @@ class VocabParallelEmbedding(PluggableLayer):
+--- a/vllm/model_executor/layers/vocab_parallel_embedding.py
++++ b/vllm/model_executor/layers/vocab_parallel_embedding.py
+@@ -287,6 +287,17 @@
              self.tp_size = get_tensor_model_parallel_world_size()
          self.tp_rank = tp_rank
          self.num_embeddings = num_embeddings
@@ -302,11 +258,9 @@ index 3cdd289..8b4ce6d 100644
          self.padding_size = padding_size
          self.org_vocab_size = org_num_embeddings or num_embeddings
          self.num_added_embeddings = num_embeddings - self.org_vocab_size
-diff --git a/base/vllm/model_executor/model_loader/base_loader.py b/patched/vllm/model_executor/model_loader/base_loader.py
-index 17ed747..027dfbf 100644
---- a/base/vllm/model_executor/model_loader/base_loader.py
-+++ b/patched/vllm/model_executor/model_loader/base_loader.py
-@@ -184,6 +184,12 @@ class BaseModelLoader(ABC):
+--- a/vllm/model_executor/model_loader/base_loader.py
++++ b/vllm/model_executor/model_loader/base_loader.py
+@@ -184,6 +184,12 @@
                  log_layer_backends(model, model_config, load_failed=True)
                  raise
  
@@ -319,11 +273,9 @@ index 17ed747..027dfbf 100644
              gc.collect()
              torch.accelerator.empty_cache()
  
-diff --git a/base/vllm/model_executor/model_loader/default_loader.py b/patched/vllm/model_executor/model_loader/default_loader.py
-index 762b588..ce9678f 100644
---- a/base/vllm/model_executor/model_loader/default_loader.py
-+++ b/patched/vllm/model_executor/model_loader/default_loader.py
-@@ -564,7 +564,18 @@ class DefaultModelLoader(BaseModelLoader):
+--- a/vllm/model_executor/model_loader/default_loader.py
++++ b/vllm/model_executor/model_loader/default_loader.py
+@@ -566,7 +566,18 @@
          self._init_ep_weight_filter(model, model_config)
          self._init_mm_encoder_only_weight_filter(model, model_config)
  
@@ -343,11 +295,9 @@ index 762b588..ce9678f 100644
  
          self.counter_after_loading_weights = time.perf_counter()
          logger.info_once(
-diff --git a/base/vllm/model_executor/models/config.py b/patched/vllm/model_executor/models/config.py
-index ebcbbdf..3ad8788 100644
---- a/base/vllm/model_executor/models/config.py
-+++ b/patched/vllm/model_executor/models/config.py
-@@ -1629,15 +1629,23 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1618,15 +1618,23 @@
                  "Qwen4Exp PLE/QSA does not support dual-batch overlap or microbatching"
              )
          spec_config = vllm_config.speculative_config
@@ -380,11 +330,9 @@ index ebcbbdf..3ad8788 100644
  
  
  class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
-diff --git a/base/vllm/models/qwen4_exp/amd/hyperconnection.py b/patched/vllm/models/qwen4_exp/amd/hyperconnection.py
-index a3dbee4..49672e7 100644
---- a/base/vllm/models/qwen4_exp/amd/hyperconnection.py
-+++ b/patched/vllm/models/qwen4_exp/amd/hyperconnection.py
-@@ -127,6 +127,90 @@ direct_register_custom_op(
+--- a/vllm/models/qwen4_exp/amd/hyperconnection.py
++++ b/vllm/models/qwen4_exp/amd/hyperconnection.py
+@@ -124,6 +124,87 @@
  )
  
  
@@ -437,11 +385,8 @@ index a3dbee4..49672e7 100644
 +            if n_inject > 0
 +            else residual.new_empty((residual.shape[0], 0))
 +        )
-+    if hc_up_gate_mix_supported(w_up, hc_count):
-+        block_input = hc_up_gate_mix(lowrank, xn, w_up)
-+    else:
-+        gate = rocm_unquantized_gemm_impl(lowrank, w_up)
-+        block_input = _hc_gate_mix(xn, gate, hc_count)
++    gate = rocm_unquantized_gemm_impl(lowrank, w_up)
++    block_input = _hc_gate_mix(xn, gate, hc_count)
 +    return out, block_input, new_inj
 +
 +
@@ -472,10 +417,10 @@ index a3dbee4..49672e7 100644
 +)
 +
 +
- def _hc_unfused_mix(
-     xn: torch.Tensor,
-     w_down: torch.Tensor,
-@@ -676,6 +760,44 @@ class GatedResidual(nn.Module):
+ # ---------------------------------------------------------------------------
+ # Gated-residual variant
+ # ---------------------------------------------------------------------------
+@@ -319,6 +400,44 @@
                  self.hc_two_stage_max_tokens,
              )
  
@@ -508,7 +453,7 @@ index a3dbee4..49672e7 100644
 +                    self.config.rms_norm_eps,
 +                    self.hc_count,
 +                    self.hc_lowrank,
-+                    self.n_inject,
++                    self.hc_count if self.use_combine else 0,
 +                )
 +            )
 +            return (
@@ -520,11 +465,9 @@ index a3dbee4..49672e7 100644
          hidden_states, xn = hc_combine_norm(
              hidden_states,
              prev_block_output,
-diff --git a/base/vllm/models/qwen4_exp/amd/model.py b/patched/vllm/models/qwen4_exp/amd/model.py
-index 87f607d..decb089 100644
---- a/base/vllm/models/qwen4_exp/amd/model.py
-+++ b/patched/vllm/models/qwen4_exp/amd/model.py
-@@ -30,11 +30,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
+--- a/vllm/models/qwen4_exp/amd/model.py
++++ b/vllm/models/qwen4_exp/amd/model.py
+@@ -30,11 +30,13 @@
      VocabParallelEmbedding,
  )
  from vllm.model_executor.models.interfaces import (
@@ -538,7 +481,7 @@ index 87f607d..decb089 100644
      SupportsHCSP,
      SupportsLoRA,
      SupportsMRoPE,
-@@ -203,6 +205,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -202,6 +204,10 @@
          self.use_sequence_parallel = (
              vllm_config.parallel_config.use_sequence_parallel_moe
          )
@@ -549,7 +492,7 @@ index 87f607d..decb089 100644
          self.ple: Qwen4ExpPLELayer | None = None
          ple_layer_ids = config.ple_layer_ids
          if (self.layer_idx + 1) in ple_layer_ids:
-@@ -274,6 +280,17 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -273,6 +279,17 @@
              prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
          )
  
@@ -567,7 +510,7 @@ index 87f607d..decb089 100644
      def forward(
          self,
          hidden_states: torch.Tensor,
-@@ -284,8 +301,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -283,8 +300,12 @@
          input_ids: torch.Tensor | None,
          query_start_loc: torch.Tensor | None,
          ngram_context: torch.Tensor | None,
@@ -581,7 +524,7 @@ index 87f607d..decb089 100644
          if self.ple is not None:
              # PLE adds directly to the multi-stream state, so pending HC state
              # must be materialized before the addition.
-@@ -294,6 +315,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -293,6 +314,8 @@
                      hidden_states, prev_block_output, prev_injection
                  )
                  prev_block_output = prev_injection = None
@@ -590,7 +533,7 @@ index 87f607d..decb089 100644
  
              if input_ids is None or query_start_loc is None or ngram_context is None:
                  raise RuntimeError("PLE inputs were not prepared")
-@@ -315,6 +338,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -314,6 +337,13 @@
          if self.use_hc_sequence_parallel:
              # Positions retain the full token axis for both text and MRoPE inputs.
              block_input = sp_all_gather(block_input)[: positions.shape[-1]]
@@ -604,7 +547,7 @@ index 87f607d..decb089 100644
          if self.layer_type == "linear_attention":
              attn_out = self.linear_attn(hidden_states=block_input)
          elif self.layer_type in _QSA_LAYER_TYPES:
-@@ -345,6 +375,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -344,6 +374,8 @@
                  mlp_out = (
                      sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
                  )
@@ -613,7 +556,7 @@ index 87f607d..decb089 100644
          return hidden_states, mlp_out, injection
  
  
-@@ -409,7 +441,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+@@ -408,7 +440,7 @@
          "deepstack_input_embeds": 0,
      }
  )
@@ -622,23 +565,9 @@ index 87f607d..decb089 100644
      hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
  
      def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-@@ -523,7 +555,12 @@ class Qwen4ExpModel(nn.Module):
-         no prefill, so it has no image rows and `inputs_embeds` is the plain token
-         embedding of `input_ids`.
-         """
--        if self.mono is None or intermediate_tensors is not None or input_ids is None:
-+        if (
-+            self.mono is None
-+            or intermediate_tensors is not None
-+            or input_ids is None
-+            or self.aux_hidden_state_layers
-+        ):
-             return None
-         step = self.mono.plan(positions)
-         if step is None:
-@@ -535,6 +572,15 @@ class Qwen4ExpModel(nn.Module):
-             return None  # and the stock forward, for the size's PIECEWISE graph
-         return hidden_states
+@@ -501,6 +533,15 @@
+             device = self.hyper_connection_mixer.hc_norm.weight.device
+             torch.utils.swap_tensors(buffer, torch.empty_like(buffer, device=device))
  
 +    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
 +        if any(layer < 0 or layer > self.config.num_hidden_layers for layer in layers):
@@ -652,7 +581,7 @@ index 87f607d..decb089 100644
      def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
          return self.embed_tokens(input_ids)
  
-@@ -547,7 +593,8 @@ class Qwen4ExpModel(nn.Module):
+@@ -513,7 +554,8 @@
          query_start_loc: torch.Tensor | None = None,
          ngram_context: torch.Tensor | None = None,
          deepstack_input_embeds: IntermediateTensors | None = None,
@@ -662,7 +591,7 @@ index 87f607d..decb089 100644
          if get_pp_group().is_first_rank:
              if inputs_embeds is not None:
                  hidden_states = inputs_embeds
-@@ -555,6 +602,8 @@ class Qwen4ExpModel(nn.Module):
+@@ -521,6 +563,8 @@
                  if input_ids is None:
                      raise ValueError("input_ids or inputs_embeds is required")
                  hidden_states = self.embed_input_ids(input_ids)
@@ -671,7 +600,7 @@ index 87f607d..decb089 100644
              if self.use_hc_sequence_parallel:
                  # The MoE padding mask stays unsharded: under torch.compile its
                  # update would land only after the graph has run.
-@@ -574,7 +623,7 @@ class Qwen4ExpModel(nn.Module):
+@@ -540,7 +584,7 @@
              enumerate(self.layers), self.start_layer, self.end_layer
          ):
              last_layer = layer
@@ -680,7 +609,7 @@ index 87f607d..decb089 100644
                  hidden_states=hidden_states,
                  prev_block_output=block_output,
                  prev_injection=injection,
-@@ -583,6 +632,11 @@ class Qwen4ExpModel(nn.Module):
+@@ -549,6 +593,11 @@
                  query_start_loc=query_start_loc,
                  ngram_context=ngram_context,
              )
@@ -692,7 +621,7 @@ index 87f607d..decb089 100644
              if deepstack_input_embeds is not None and layer_idx < len(
                  deepstack_input_embeds
              ):
-@@ -649,6 +703,15 @@ class Qwen4ExpModel(nn.Module):
+@@ -615,6 +664,15 @@
              # this tensor is needed by the final mixer regardless).
              num_tokens = multi_hidden.shape[0]
              self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
@@ -708,7 +637,7 @@ index 87f607d..decb089 100644
          return sample_hidden_states
  
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-@@ -702,6 +765,7 @@ class Qwen4ExpForCausalLM(
+@@ -668,6 +726,7 @@
      SupportsLoRA,
      SupportsMRoPE,
      SupportsPP,
@@ -716,160 +645,9 @@ index 87f607d..decb089 100644
      Qwen4ExpMixtureOfExperts,
      IsHybrid,
      SupportsReplaySSM,
-diff --git a/base/vllm/models/qwen4_exp/amd/ops/qsa.py b/patched/vllm/models/qwen4_exp/amd/ops/qsa.py
-index e832bb1..cef32ee 100644
---- a/base/vllm/models/qwen4_exp/amd/ops/qsa.py
-+++ b/patched/vllm/models/qwen4_exp/amd/ops/qsa.py
-@@ -1136,7 +1136,26 @@ def qsa_select_paged_tokens(
-     for row_start in range(0, rows, rows_per_chunk):
-         row_end = min(row_start + rows_per_chunk, rows)
-         row_slice = slice(row_start, row_end)
--        if use_aiter:
-+        # --- radiance: native gfx1201 FP8-WMMA QSA indexer scorer ---
-+        _rad_res = None
-+        try:
-+            import radiance_qsa_dispatch as _rqsa
-+
-+            _rad_res = _rqsa.maybe_qsa_mqa_logits_fp8(
-+                q[row_slice],
-+                k_cache,
-+                page_table,
-+                token_to_req[row_slice],
-+                query_positions[row_slice],
-+                sequence_lengths,
-+                compress_ratio,
-+                columns,
-+            )
-+        except Exception:
-+            _rad_res = None
-+        if _rad_res is not None:
-+            logits, visible_blocks = _rad_res
-+        elif use_aiter:
-             from aiter.ops.qsa import qsa_paged_mqa_logits
- 
-             # Same scores and visible counts; MFMA kernels that read a request's
-@@ -1239,6 +1258,8 @@ def qsa_sparse_paged_attention(
-     block_table: torch.Tensor,
-     token_to_req: torch.Tensor,
-     out: torch.Tensor | None = None,
-+    k_scale: float = 1.0,
-+    v_scale: float = 1.0,
- ) -> torch.Tensor:
-     """Run sparse GQA directly over paged bf16 or fp8 K/V caches."""
-     if not q.is_cuda or not HAS_TRITON:
-@@ -1280,13 +1301,34 @@ def qsa_sparse_paged_attention(
-     if not q.shape[0]:
-         return out
- 
-+    # --- radiance: native gfx1201 FP8-WMMA QSA sparse paged attention (3.6-5.5x prefill, 1.8x decode) ---
-+    if is_fp8:
-+        try:
-+            import radiance_qsa_dispatch as _radiance_qsa
-+
-+            if _radiance_qsa.maybe_qsa_sparse_paged_attention(
-+                q,
-+                k_cache,
-+                v_cache,
-+                logical_indices,
-+                block_table,
-+                token_to_req,
-+                out,
-+                k_scale=k_scale,
-+                v_scale=v_scale,
-+            ):
-+                return out
-+        except Exception:
-+            pass
-+
-     group_size = q.shape[1] // k_cache.shape[2]
-     block_m = triton.next_power_of_2(group_size)
-     base_programs = q.shape[0] * k_cache.shape[2]
-     cdna_version = get_cdna_version()
-+    from vllm.platforms.rocm import on_rdna4
-     cdna_bf16 = cdna_version in (3, 4) and k_cache.dtype == torch.bfloat16
--    if cdna_bf16:
--        # tl.dot with fewer than 16 rows is slow on CDNA3/4; pad the head group.
-+    if cdna_bf16 or on_rdna4():
-+        # tl.dot with fewer than 16 rows disables WMMA on CDNA3/4 and RDNA4 (gfx1201).
-         block_m = max(block_m, 16)
-     small_profile_limit = 8 if block_m <= 8 else 4
- 
-diff --git a/base/vllm/models/qwen4_exp/amd/qsa.py b/patched/vllm/models/qwen4_exp/amd/qsa.py
-index a9525a2..fbed38d 100644
---- a/base/vllm/models/qwen4_exp/amd/qsa.py
-+++ b/patched/vllm/models/qwen4_exp/amd/qsa.py
-@@ -395,21 +395,33 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
-             value_cache = value_cache.view(fp8_dtype)
-         if query.dtype != torch.bfloat16:
-             raise NotImplementedError("Qwen4Exp QSA requires BF16 queries")
--        if key_cache.dtype != torch.bfloat16 and (
--            layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0
--        ):
--            raise NotImplementedError(
--                "Qwen4Exp QSA with an FP8 KV cache requires unit scales on "
--                "the AMD path (the NVIDIA port's host-side dequant fold is "
--                "not yet ported here). Use bf16 KV caches or unit scales."
--            )
-+        has_nonunit_kv_scale = (
-+            key_cache.dtype != torch.bfloat16
-+            and (layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0)
-+        )
-+        if has_nonunit_kv_scale:
-+            # --- radiance: native gfx1201 QSA supports calibrated FP8 k_scale / v_scale ---
-+            _radiance_qsa_ok = False
-+            try:
-+                import radiance_qsa_dispatch as _radiance_qsa
-+
-+                _radiance_qsa_ok = bool(_radiance_qsa.ENABLED)
-+            except Exception:
-+                pass
-+            if not _radiance_qsa_ok:
-+                raise NotImplementedError(
-+                    "Qwen4Exp QSA with an FP8 KV cache requires unit scales on "
-+                    "the AMD path (the NVIDIA port's host-side dequant fold is "
-+                    "not yet ported here). Use bf16 KV caches or unit scales."
-+                )
- 
-         from .ops.qsa import qsa_sparse_paged_attention
- 
-         num_row_tokens = num_tokens
-         self._warm_flydsl_prefill(query, kv_cache, logical_indices)
-         flydsl_prefill = (
--            indexer_metadata is not None
-+            not has_nonunit_kv_scale
-+            and indexer_metadata is not None
-             and indexer_metadata.num_prefill_tokens > 0
-             and _akr_prefill_serves(
-                 query[indexer_metadata.num_decode_tokens : num_tokens],
-@@ -420,8 +432,12 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
-         if flydsl_prefill:
-             assert indexer_metadata is not None
-             num_row_tokens = indexer_metadata.num_decode_tokens
--        if num_row_tokens and _akr_decode_serves(
--            query[:num_row_tokens], kv_cache, logical_indices[:num_row_tokens]
-+        if (
-+            not has_nonunit_kv_scale
-+            and num_row_tokens
-+            and _akr_decode_serves(
-+                query[:num_row_tokens], kv_cache, logical_indices[:num_row_tokens]
-+            )
-         ):
-             from amd_kernels.attention import qsa_sparse_decode_paged
- 
-@@ -443,6 +459,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
-                 attn_metadata.block_table,
-                 token_to_req[:num_row_tokens],
-                 output[:num_row_tokens],
-+                k_scale=layer._k_scale_float,
-+                v_scale=layer._v_scale_float,
-             )
-         if flydsl_prefill:
-             assert indexer_metadata is not None
-diff --git a/base/vllm/models/qwen4_exp/common/qsa_indexer.py b/patched/vllm/models/qwen4_exp/common/qsa_indexer.py
-index 89308e9..34f4052 100644
---- a/base/vllm/models/qwen4_exp/common/qsa_indexer.py
-+++ b/patched/vllm/models/qwen4_exp/common/qsa_indexer.py
-@@ -901,7 +901,11 @@ class QSARawKeyCache(_QSAIndexerCache):
+--- a/vllm/models/qwen4_exp/common/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/common/qsa_indexer.py
+@@ -914,7 +914,11 @@
          # the scheduler block size). Anything narrower lets a rejected draft row
          # overwrite a committed key the next step needs to close the group.
          span = self.compress_ratio + vllm_config.num_speculative_tokens
@@ -882,11 +660,9 @@ index 89308e9..34f4052 100644
          assert self.cache_config.block_size % capacity == 0, (
              f"QSA ring capacity {capacity} must divide the attention block "
              f"size {self.cache_config.block_size}"
-diff --git a/base/vllm/parser/engine/parser_engine.py b/patched/vllm/parser/engine/parser_engine.py
-index e293fe1..40a31ce 100644
---- a/base/vllm/parser/engine/parser_engine.py
-+++ b/patched/vllm/parser/engine/parser_engine.py
-@@ -1257,6 +1257,19 @@ class ParserEngine(Parser):
+--- a/vllm/parser/engine/parser_engine.py
++++ b/vllm/parser/engine/parser_engine.py
+@@ -1257,6 +1257,19 @@
                              "arg converter failed (extract): %s", raw_body[:80]
                          )
                          args_json = self._extract_args_json(raw_body, name)
@@ -906,11 +682,9 @@ index e293fe1..40a31ce 100644
                  else:
                      args_json = self._extract_args_json(raw_body, name)
              else:
-diff --git a/base/vllm/parser/qwen3.py b/patched/vllm/parser/qwen3.py
-index da7cf20..7a55eb1 100644
---- a/base/vllm/parser/qwen3.py
-+++ b/patched/vllm/parser/qwen3.py
-@@ -356,7 +356,25 @@ class Qwen3Parser(ParserEngine):
+--- a/vllm/parser/qwen3.py
++++ b/vllm/parser/qwen3.py
+@@ -356,7 +356,25 @@
          **kwargs,
      ) -> None:
          chat_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
@@ -937,11 +711,9 @@ index da7cf20..7a55eb1 100644
          kwargs.setdefault(
              "parser_engine_config",
              qwen3_config(
-diff --git a/base/vllm/platforms/rocm.py b/patched/vllm/platforms/rocm.py
-index 0eaecb5..9666865 100644
---- a/base/vllm/platforms/rocm.py
-+++ b/patched/vllm/platforms/rocm.py
-@@ -203,6 +203,10 @@ def _get_gcn_arch() -> str:
+--- a/vllm/platforms/rocm.py
++++ b/vllm/platforms/rocm.py
+@@ -203,6 +203,10 @@
      """Get GCN arch via amdsmi (no CUDA init), fallback to torch.cuda.
      Called once at module level; result stored in _GCN_ARCH.
      """
@@ -952,23 +724,21 @@ index 0eaecb5..9666865 100644
      try:
          return _query_gcn_arch_from_amdsmi()
      except Exception as e:
-diff --git a/base/vllm/third_party/flash_linear_attention/ops/chunk.py b/patched/vllm/third_party/flash_linear_attention/ops/chunk.py
-index cc7d78e..8de988e 100644
---- a/base/vllm/third_party/flash_linear_attention/ops/chunk.py
-+++ b/patched/vllm/third_party/flash_linear_attention/ops/chunk.py
-@@ -20,6 +20,11 @@ from .utils import FLA_CHUNK_SIZE, SUPPRESS_LEVEL, input_guard
+--- a/vllm/third_party/flash_linear_attention/ops/chunk.py
++++ b/vllm/third_party/flash_linear_attention/ops/chunk.py
+@@ -19,6 +19,11 @@
+ from .utils import FLA_CHUNK_SIZE, SUPPRESS_LEVEL, input_guard
  from .wy_fast import recompute_w_u_fwd
  
- 
++
 +try:
 +    import radiance_gdn as _radiance_gdn
 +except Exception:
 +    _radiance_gdn = None
-+
+ 
  def chunk_gated_delta_rule_fwd(
      q: torch.Tensor,
-     k: torch.Tensor,
-@@ -51,6 +56,16 @@ def chunk_gated_delta_rule_fwd(
+@@ -51,6 +56,16 @@
      A = solve_tril(
          A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
      )
@@ -985,14 +755,14 @@ index cc7d78e..8de988e 100644
      w, u = recompute_w_u_fwd(
          k=k,
          v=v,
-diff --git a/base/vllm/third_party/flash_linear_attention/ops/solve_tril.py b/patched/vllm/third_party/flash_linear_attention/ops/solve_tril.py
-index b0dbaf7..286538f 100644
---- a/base/vllm/third_party/flash_linear_attention/ops/solve_tril.py
-+++ b/patched/vllm/third_party/flash_linear_attention/ops/solve_tril.py
-@@ -25,6 +25,16 @@ assert FLA_TRIL_PRECISION in ALLOWED_TRIL_PRECISIONS, (
+--- a/vllm/third_party/flash_linear_attention/ops/solve_tril.py
++++ b/vllm/third_party/flash_linear_attention/ops/solve_tril.py
+@@ -23,6 +23,16 @@
+ assert FLA_TRIL_PRECISION in ALLOWED_TRIL_PRECISIONS, (
+     f"FLA_TRIL_PRECISION must be one of {ALLOWED_TRIL_PRECISIONS}, but got {FLA_TRIL_PRECISION}"
  )
- 
- 
++
++
 +@triton.jit
 +def _tril_dot(a, b, input_precision: tl.constexpr):
 +    # gfx1201 (RDNA4) has no fp32/tf32 matrix-core path, so an fp32-operand dot
@@ -1001,12 +771,10 @@ index b0dbaf7..286538f 100644
 +    # diagonal inverse (all O(1)); the result is stored bf16 downstream, so fp16
 +    # (10-bit mantissa) intermediates are strictly finer than the store target.
 +    return tl.dot(a.to(tl.float16), b.to(tl.float16))
-+
-+
+ 
+ 
  @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
- @triton.autotune(
-     configs=[
-@@ -177,8 +187,8 @@ def merge_16x16_to_32x32_inverse_kernel(
+@@ -177,8 +187,8 @@
      else:
          b_A_21 = desc.load([i_t * BT + 16, 0]).to(tl.float32)
  
@@ -1017,7 +785,7 @@ index b0dbaf7..286538f 100644
          b_Ai_11,
          input_precision=DOT_PRECISION,
      )
-@@ -329,39 +339,39 @@ def merge_16x16_to_64x64_inverse_kernel(
+@@ -329,39 +339,39 @@
          b_A_42 = desc.load([i_t * BT + 48, 16]).to(tl.float32)
          b_A_43 = desc.load([i_t * BT + 48, 32]).to(tl.float32)
  
@@ -1048,20 +816,24 @@ index b0dbaf7..286538f 100644
          b_Ai_33,
 -        tl.dot(b_A_31, b_Ai_11, input_precision=DOT_PRECISION)
 -        + tl.dot(b_A_32, b_Ai_21, input_precision=DOT_PRECISION),
+-        input_precision=DOT_PRECISION,
+-    )
+-    b_Ai_42 = -tl.dot(
 +        _tril_dot(b_A_31, b_Ai_11, input_precision=DOT_PRECISION)
 +        + _tril_dot(b_A_32, b_Ai_21, input_precision=DOT_PRECISION),
-         input_precision=DOT_PRECISION,
-     )
--    b_Ai_42 = -tl.dot(
++        input_precision=DOT_PRECISION,
++    )
 +    b_Ai_42 = -_tril_dot(
          b_Ai_44,
 -        tl.dot(b_A_42, b_Ai_22, input_precision=DOT_PRECISION)
 -        + tl.dot(b_A_43, b_Ai_32, input_precision=DOT_PRECISION),
+-        input_precision=DOT_PRECISION,
+-    )
+-    b_Ai_41 = -tl.dot(
 +        _tril_dot(b_A_42, b_Ai_22, input_precision=DOT_PRECISION)
 +        + _tril_dot(b_A_43, b_Ai_32, input_precision=DOT_PRECISION),
-         input_precision=DOT_PRECISION,
-     )
--    b_Ai_41 = -tl.dot(
++        input_precision=DOT_PRECISION,
++    )
 +    b_Ai_41 = -_tril_dot(
          b_Ai_44,
 -        tl.dot(b_A_41, b_Ai_11, input_precision=DOT_PRECISION)
@@ -1073,11 +845,9 @@ index b0dbaf7..286538f 100644
          input_precision=DOT_PRECISION,
      )
  
-diff --git a/base/vllm/v1/core/sched/async_scheduler.py b/patched/vllm/v1/core/sched/async_scheduler.py
-index 142c82e..657bd1b 100644
---- a/base/vllm/v1/core/sched/async_scheduler.py
-+++ b/patched/vllm/v1/core/sched/async_scheduler.py
-@@ -49,6 +49,12 @@ class AsyncScheduler(Scheduler):
+--- a/vllm/v1/core/sched/async_scheduler.py
++++ b/vllm/v1/core/sched/async_scheduler.py
+@@ -49,6 +49,12 @@
              # Add placeholders for the new draft/spec tokens.
              # We will update the actual spec token ids in the worker process.
              request.spec_token_ids = spec_token_placeholders
@@ -1090,11 +860,9 @@ index 142c82e..657bd1b 100644
  
              # Set the next step index in which this request is eligible to be
              # scheduled for decode (for PP microbatching).
-diff --git a/base/vllm/v1/core/sched/scheduler.py b/patched/vllm/v1/core/sched/scheduler.py
-index 32f93ff..b82c00b 100644
---- a/base/vllm/v1/core/sched/scheduler.py
-+++ b/patched/vllm/v1/core/sched/scheduler.py
-@@ -802,6 +802,10 @@ class Scheduler(SchedulerInterface):
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -810,6 +810,10 @@
                  long_prefill_token_threshold, input_budget // num_eligible_reqs
              )
  
@@ -1105,7 +873,7 @@ index 32f93ff..b82c00b 100644
          # First, schedule the RUNNING requests.
          req_index = 0
          while req_index < len(self.running) and token_budget > 0:
-@@ -822,7 +826,11 @@ class Scheduler(SchedulerInterface):
+@@ -830,7 +834,11 @@
                  req_index += 1
                  continue
  
@@ -1118,7 +886,7 @@ index 32f93ff..b82c00b 100644
                  # DP prefill balancing: defer this in-progress prefill chunk to a
                  # cadence-aligned step; decodes still run to fill this step.
                  req_index += 1
-@@ -839,7 +847,10 @@ class Scheduler(SchedulerInterface):
+@@ -847,7 +855,10 @@
                  + request.num_output_placeholders
                  - request.num_computed_tokens
              )
@@ -1130,7 +898,7 @@ index 32f93ff..b82c00b 100644
                  num_new_tokens = long_prefill_token_threshold
              num_new_tokens = min(
                  num_new_tokens, token_budget, input_budget - draft_slots
-@@ -1353,6 +1364,7 @@ class Scheduler(SchedulerInterface):
+@@ -1361,6 +1372,7 @@
                  elif (
                      defer_prefills
                      and effective_computed_tokens < request.num_tokens - 1
@@ -1138,7 +906,7 @@ index 32f93ff..b82c00b 100644
                  ):
                      # DP prefill balancing: defer this step's local prefill
                      # compute to a cadence-aligned step.
-@@ -1395,7 +1407,10 @@ class Scheduler(SchedulerInterface):
+@@ -1403,7 +1415,10 @@
                              num_new_tokens = padded_num_tokens
                              pad_spec_decode = True
  
@@ -1150,7 +918,7 @@ index 32f93ff..b82c00b 100644
                          num_new_tokens = long_prefill_token_threshold
  
                      # chunked prefill has to be enabled explicitly to allow
-@@ -2511,6 +2526,7 @@ class Scheduler(SchedulerInterface):
+@@ -2521,6 +2536,7 @@
                  num_sampled = self.num_sampled_tokens_per_step
                  num_accepted = max(len(generated_token_ids) - num_sampled, 0)
                  num_rejected = len(scheduled_spec_token_ids) - num_accepted
@@ -1158,7 +926,7 @@ index 32f93ff..b82c00b 100644
                  # Rejections roll back num_computed_tokens (and, under async
                  # scheduling, num_output_placeholders, which covers the spec
                  # tokens). A stale rejection count predates the preemption
-@@ -3147,6 +3163,7 @@ class Scheduler(SchedulerInterface):
+@@ -3157,6 +3173,7 @@
              request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
                  request, spec_token_ids
              )
@@ -1166,7 +934,7 @@ index 32f93ff..b82c00b 100644
  
      def update_draft_token_ids_in_output(
          self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput
-@@ -4111,3 +4128,111 @@ class Scheduler(SchedulerInterface):
+@@ -4125,3 +4142,111 @@
          self.failed_recving_kv_req_ids |= async_failed_req_ids
          # Return sync affected IDs to skip in update_from_output
          return sync_failed_req_ids
@@ -1278,11 +1046,9 @@ index 32f93ff..b82c00b 100644
 +
 +    Scheduler.schedule = _rt_schedule
 +    Scheduler.update_from_output = _rt_update
-diff --git a/base/vllm/v1/engine/core.py b/patched/vllm/v1/engine/core.py
-index 04f19cc..f7d9767 100644
---- a/base/vllm/v1/engine/core.py
-+++ b/patched/vllm/v1/engine/core.py
-@@ -3222,3 +3222,42 @@ class EngineCoreActor(EngineCoreActorMixin, EngineCoreProc):
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -3240,3 +3240,42 @@
              collect_stats,
              engine_index=dp_rank,
          )
@@ -1325,11 +1091,9 @@ index 04f19cc..f7d9767 100644
 +            self.step_fn = _swbq
 +
 +    EngineCore.__init__ = _rt_init
-diff --git a/base/vllm/v1/worker/gpu/async_utils.py b/patched/vllm/v1/worker/gpu/async_utils.py
-index 21c5a8c..4651f26 100644
---- a/base/vllm/v1/worker/gpu/async_utils.py
-+++ b/patched/vllm/v1/worker/gpu/async_utils.py
-@@ -321,3 +321,30 @@ def stream(to_stream: torch.Stream, from_stream: torch.Stream):
+--- a/vllm/v1/worker/gpu/async_utils.py
++++ b/vllm/v1/worker/gpu/async_utils.py
+@@ -329,3 +329,30 @@
          yield
      finally:
          torch.accelerator.set_stream(from_stream)
@@ -1360,11 +1124,9 @@ index 21c5a8c..4651f26 100644
 +        return _rt_orig_get_output(self)
 +
 +    AsyncOutput.get_output = _rt_get_output
-diff --git a/base/vllm/v1/worker/gpu/model_runner.py b/patched/vllm/v1/worker/gpu/model_runner.py
-index dde623a..bdb8296 100644
---- a/base/vllm/v1/worker/gpu/model_runner.py
-+++ b/patched/vllm/v1/worker/gpu/model_runner.py
-@@ -428,6 +428,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -427,6 +427,11 @@
                      model_config=self.vllm_config.model_config,
                  )
              log_layer_backends(self.model, self.vllm_config.model_config)
@@ -1376,7 +1138,7 @@ index dde623a..bdb8296 100644
              if self.lora_config:
                  self.model = self.load_lora_model(
                      self.model, self.vllm_config, self.device
-@@ -1764,7 +1769,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1763,7 +1768,20 @@
              logits = logits[:, : self.vocab_size]
          else:
              sample_hidden_states = hidden_states[input_batch.logits_indices]
@@ -1398,11 +1160,9 @@ index dde623a..bdb8296 100644
  
          if self.masked_token_ids is not None:
              logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
-diff --git a/base/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/patched/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
-index 87851ae..40d6b9c 100644
---- a/base/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
-+++ b/patched/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
-@@ -42,9 +42,20 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -42,9 +42,20 @@
      )
      draft_vllm_config = speculative_config.apply_draft_eplb_overrides(draft_vllm_config)
      with set_model_tag("dflash_head"):
@@ -1426,11 +1186,9 @@ index 87851ae..40d6b9c 100644
  
      target_language_model = (
          target_model.get_language_model()
-diff --git a/base/vllm/v1/worker/gpu_worker.py b/patched/vllm/v1/worker/gpu_worker.py
-index fb7d00e..6edcaae 100644
---- a/base/vllm/v1/worker/gpu_worker.py
-+++ b/patched/vllm/v1/worker/gpu_worker.py
-@@ -1976,3 +1976,63 @@ def init_worker_distributed_environment(
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -1992,3 +1992,63 @@
      # Init ec connector here before KV caches init
      # NOTE: We do not init KV caches for Encoder-only instance in EPD disagg mode
      ensure_ec_transfer_initialized(vllm_config)
@@ -1494,3 +1252,287 @@ index fb7d00e..6edcaae 100644
 +    Worker.execute_model = _rt_execute_model
 +    Worker.sample_tokens = _rt_sample_tokens
 +    _rt_log.info("RADIANCE_STEP_TRACE=%d armed (Worker.execute_model / sample_tokens / AsyncOutput.get_output wrapped)", _RT_N)
+--- a/vllm/models/qwen4_exp/amd/ops/qsa.py
++++ b/vllm/models/qwen4_exp/amd/ops/qsa.py
+@@ -966,17 +966,37 @@
+     for row_start in range(0, rows, rows_per_chunk):
+         row_end = min(row_start + rows_per_chunk, rows)
+         row_slice = slice(row_start, row_end)
+-        logits, visible_blocks = qsa_mqa_paged(
+-            q[row_slice],
+-            k_cache,
+-            page_table,
+-            token_to_req[row_slice],
+-            query_positions[row_slice],
+-            sequence_lengths,
+-            compress_ratio,
+-            num_columns=columns,
+-            single_row_decode=single_row_decode,
+-        )
++        # --- radiance: native gfx1201 FP8-WMMA QSA indexer scorer ---
++        _rad_res = None
++        try:
++            import radiance_qsa_dispatch as _rqsa
++
++            _rad_res = _rqsa.maybe_qsa_mqa_logits_fp8(
++                q[row_slice],
++                k_cache,
++                page_table,
++                token_to_req[row_slice],
++                query_positions[row_slice],
++                sequence_lengths,
++                compress_ratio,
++                columns,
++            )
++        except Exception:
++            _rad_res = None
++        if _rad_res is not None:
++            logits, visible_blocks = _rad_res
++        else:
++            logits, visible_blocks = qsa_mqa_paged(
++                q[row_slice],
++                k_cache,
++                page_table,
++                token_to_req[row_slice],
++                query_positions[row_slice],
++                sequence_lengths,
++                compress_ratio,
++                num_columns=columns,
++                single_row_decode=single_row_decode,
++            )
+         blocks = blocks_buffer[: row_end - row_start]
+         use_cooperative_topk = (
+             current_platform.is_cuda()
+@@ -1034,6 +1054,8 @@
+     block_table: torch.Tensor,
+     token_to_req: torch.Tensor,
+     out: torch.Tensor | None = None,
++    k_scale: float = 1.0,
++    v_scale: float = 1.0,
+ ) -> torch.Tensor:
+     """Run sparse GQA directly over paged bf16 or fp8 K/V caches."""
+     if not q.is_cuda or not HAS_TRITON:
+@@ -1075,13 +1097,34 @@
+     if not q.shape[0]:
+         return out
+ 
++    # --- radiance: native gfx1201 FP8-WMMA QSA sparse paged attention (3.6-5.5x prefill, 1.8x decode) ---
++    if is_fp8:
++        try:
++            import radiance_qsa_dispatch as _radiance_qsa
++
++            if _radiance_qsa.maybe_qsa_sparse_paged_attention(
++                q,
++                k_cache,
++                v_cache,
++                logical_indices,
++                block_table,
++                token_to_req,
++                out,
++                k_scale=k_scale,
++                v_scale=v_scale,
++            ):
++                return out
++        except Exception:
++            pass
++
+     group_size = q.shape[1] // k_cache.shape[2]
+     block_m = triton.next_power_of_2(group_size)
+     base_programs = q.shape[0] * k_cache.shape[2]
+     cdna_version = get_cdna_version()
++    from vllm.platforms.rocm import on_rdna4
+     cdna_bf16 = cdna_version in (3, 4) and k_cache.dtype == torch.bfloat16
+-    if cdna_bf16:
+-        # tl.dot with fewer than 16 rows is slow on CDNA3/4; pad the head group.
++    if cdna_bf16 or on_rdna4():
++        # tl.dot with fewer than 16 rows disables WMMA on CDNA3/4 and RDNA4 (gfx1201).
+         block_m = max(block_m, 16)
+     small_profile_limit = 8 if block_m <= 8 else 4
+ 
+--- a/vllm/models/qwen4_exp/amd/qsa.py
++++ b/vllm/models/qwen4_exp/amd/qsa.py
+@@ -488,14 +488,24 @@
+             value_cache = value_cache.view(fp8_dtype)
+         if query.dtype != torch.bfloat16:
+             raise NotImplementedError("Qwen4Exp QSA requires BF16 queries")
+-        if key_cache.dtype != torch.bfloat16 and (
++        has_nonunit_kv_scale = key_cache.dtype != torch.bfloat16 and (
+             layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0
+-        ):
+-            raise NotImplementedError(
+-                "Qwen4Exp QSA with an FP8 KV cache requires unit scales on "
+-                "the AMD path (the NVIDIA port's host-side dequant fold is "
+-                "not yet ported here). Use bf16 KV caches or unit scales."
+-            )
++        )
++        if has_nonunit_kv_scale:
++            # --- radiance: native gfx1201 QSA supports calibrated FP8 k_scale / v_scale ---
++            _radiance_qsa_ok = False
++            try:
++                import radiance_qsa_dispatch as _radiance_qsa
++
++                _radiance_qsa_ok = bool(_radiance_qsa.ENABLED)
++            except Exception:
++                pass
++            if not _radiance_qsa_ok:
++                raise NotImplementedError(
++                    "Qwen4Exp QSA with an FP8 KV cache requires unit scales on "
++                    "the AMD path (the NVIDIA port's host-side dequant fold is "
++                    "not yet ported here). Use bf16 KV caches or unit scales."
++                )
+ 
+         from .ops.qsa import qsa_sparse_paged_attention
+ 
+@@ -507,6 +517,8 @@
+             attn_metadata.block_table,
+             token_to_req,
+             output[:num_tokens],
++            k_scale=layer._k_scale_float,
++            v_scale=layer._v_scale_float,
+         )
+         return output
+ 
+--- a/vllm/model_executor/kernels/linear/scaled_mm/pytorch.py
++++ b/vllm/model_executor/kernels/linear/scaled_mm/pytorch.py
+@@ -159,6 +159,29 @@
+             return False, "cannot be used with per tensor activation and weight scales."
+ 
+         return True, None
++
++    def apply_weights(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        # --- radiance: native gfx1201 small-M FP8 W8A16 decode GEMM (M<=64) ---
++        if isinstance(x, torch.Tensor) and x.dtype == torch.bfloat16:
++            maybe_out_dtype = self.config.out_dtype
++            out_dtype = x.dtype if maybe_out_dtype is None else maybe_out_dtype
++            if out_dtype == torch.bfloat16:
++                try:
++                    import radiance_fp8_dispatch as _radiance_fp8
++                except Exception:
++                    _radiance_fp8 = None
++                if _radiance_fp8 is not None and _radiance_fp8.ENABLED:
++                    w, w_s, _, _ = self._get_layer_params(layer)
++                    x_2d = x.view(-1, x.shape[-1])
++                    res = _radiance_fp8.run_fp8_rowwise_linear(x_2d, w, w_s, bias)
++                    if res is not None:
++                        return res.view(*x.shape[:-1], w.shape[1])
++        return super().apply_weights(layer, x, bias)
+ 
+     def apply_scaled_mm(
+         self,
+--- a/vllm/renderers/registry.py
++++ b/vllm/renderers/registry.py
+@@ -32,6 +32,7 @@
+     "kimi_audio": ("hf", "HfRenderer"),
+     "kimi_k3": ("kimi_k3", "KimiK3Renderer"),
+     "mistral": ("mistral", "MistralRenderer"),
++    "qwen4": ("qwen4", "Qwen4Renderer"),
+     "terratorch": ("terratorch", "TerratorchRenderer"),
+     "unlimited_ocr2": ("unlimited_ocr2", "UnlimitedOCR2Renderer"),
+ }
+--- a/vllm/tokenizers/registry.py
++++ b/vllm/tokenizers/registry.py
+@@ -58,6 +58,7 @@
+     "kimi_audio": ("kimi_audio", "KimiAudioTokenizer"),
+     "kimi_k3": ("hf", "CachedHfTokenizer"),
+     "mistral": ("mistral", "MistralTokenizer"),
++    "qwen4": ("hf", "CachedHfTokenizer"),
+     # Inkling uses the plain HF tokenizer for token operations; the "inkling"
+     # mode exists to select the InklingRenderer, which renders chat to
+     # token ids natively (Inkling has no Jinja chat template).
+--- a/vllm/tool_parsers/__init__.py
++++ b/vllm/tool_parsers/__init__.py
+@@ -218,6 +218,10 @@
+         "qwen3_engine_tool_parser",
+         "Qwen3EngineToolParser",
+     ),
++    "qwen4": (
++        "qwen4_engine_tool_parser",
++        "Qwen4EngineToolParser",
++    ),
+     "ripple": (
+         "ripple_engine_tool_parser",
+         "RippleEngineToolParser",
+--- a/vllm/reasoning/__init__.py
++++ b/vllm/reasoning/__init__.py
+@@ -169,6 +169,10 @@
+         "qwen3_engine_reasoning_parser",
+         "Qwen3ParserReasoningAdapter",
+     ),
++    "qwen4": (
++        "qwen4_engine_reasoning_parser",
++        "Qwen4ParserReasoningAdapter",
++    ),
+     "ripple": (
+         "ripple_engine_reasoning_parser",
+         "RippleParserReasoningAdapter",
+--- a/vllm/transformers_utils/config.py
++++ b/vllm/transformers_utils/config.py
+@@ -442,6 +442,18 @@
+             }
+             kwargs.setdefault("name_or_path", str(model))
+             config = Gemma4TextConfig.from_dict(config_dict, **kwargs)
++        elif model_type == "qwen4_moe":
++            from transformers import Qwen4ExpConfig
++
++            # Temporary adapter until Transformers supports qwen4_moe configs.
++            for section in ("text", "vision"):
++                if f"{section}_config" in config_dict:
++                    config_dict[f"{section}_config"]["model_type"] = (
++                        f"qwen4_exp_{section}"
++                    )
++            config_dict["model_type"] = "qwen4_exp"
++            kwargs.setdefault("name_or_path", str(model))
++            config = Qwen4ExpConfig.from_dict(config_dict, **kwargs)
+         elif model_type in _THINKER_MODEL_TYPES and "thinker_config" in config_dict:
+             thinker_config = config_dict.pop("thinker_config")
+             kwargs.setdefault("name_or_path", str(model))
+--- a/vllm/parser/engine/registered_adapters.py
++++ b/vllm/parser/engine/registered_adapters.py
+@@ -27,6 +27,7 @@
+ from vllm.parser.nemotron_v3 import NemotronV3Parser
+ from vllm.parser.plamo3 import Plamo3Parser
+ from vllm.parser.qwen3 import Qwen3Parser
++from vllm.parser.qwen4 import Qwen4Parser
+ from vllm.parser.ripple import RippleParser
+ from vllm.parser.seed_oss import SeedOssParser
+ from vllm.parser.step3p5 import Step3p5Parser
+@@ -93,6 +94,11 @@
+ ) = make_adapters(Qwen3Parser)
+ 
+ (
++    Qwen4ParserReasoningAdapter,
++    Qwen4ParserToolAdapter,
++) = make_adapters(Qwen4Parser)
++
++(
+     ZayaParserReasoningAdapter,
+     ZayaParserToolAdapter,
+ ) = make_adapters(ZayaParser)
+--- a/vllm/model_executor/models/registry.py
++++ b/vllm/model_executor/models/registry.py
+@@ -643,6 +643,10 @@
+         "Qwen3_5MoeForConditionalGeneration",
+     ),
+     "Qwen4ExpForConditionalGeneration": (
++        "vllm.models.qwen4_exp",
++        "Qwen4ExpForConditionalGeneration",
++    ),
++    "Qwen4MoeForConditionalGeneration": (
+         "vllm.models.qwen4_exp",
+         "Qwen4ExpForConditionalGeneration",
+     ),
+--- a/vllm/config/engram.py
++++ b/vllm/config/engram.py
+@@ -24,6 +24,7 @@
+     "HYV4FlashVLForConditionalGeneration": "engram_layer_ids",
+     "Qwen4ExpForCausalLM": "ple_layer_ids",
+     "Qwen4ExpForConditionalGeneration": "ple_layer_ids",
++    "Qwen4MoeForConditionalGeneration": "ple_layer_ids",
+ }
+ # Fields of models whose tables an Engram pool can split (`peer_group_size`).
+ _PEER_GROUP_FIELDS = {"engram_layer_ids", "ple_layer_ids"}

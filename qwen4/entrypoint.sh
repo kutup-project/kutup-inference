@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs inside vllm/vllm-openai-rocm:qwen4 (started by qwen4/serve.sh):
+# Runs inside vllm/vllm-openai-rocm:v0.35.0 (started by qwen4/serve.sh):
 #   1. Build Radiance gfx1201 HIP modules (radiance_mxfp4_fp8.so + r4d.so) once per image
 #   2. Install gfx1201-compiled vLLM C++/HIP extensions (_C*.so)
 #   3. Apply and verify the Radiance qwen4 overlay (including Qwen4 DFlash2 & QSA fixes)
@@ -48,12 +48,14 @@ if [ -f /overlay/tunableop_gfx1201_qwen4.csv ]; then
   done
 fi
 
-# Install gfx1201-enabled vLLM C++/HIP extensions (qwen4 image omits gfx1201 fatbin)
-for so in _C.abi3.so _C_stable_libtorch.abi3.so _moe_C_stable_libtorch.abi3.so _rocm_C.abi3.so; do
-  if [ -f "/gfx1201-so/$so" ]; then
-    cp "/gfx1201-so/$so" "$SP/vllm/$so"
-  fi
-done
+# Install gfx1201-enabled vLLM C++/HIP extensions only if the base image omits gfx1201
+if ! grep -qa gfx1201 "$SP/vllm/_C.abi3.so"; then
+  for so in _C.abi3.so _C_stable_libtorch.abi3.so _moe_C_stable_libtorch.abi3.so _rocm_C.abi3.so; do
+    if [ -f "/gfx1201-so/$so" ]; then
+      cp "/gfx1201-so/$so" "$SP/vllm/$so"
+    fi
+  done
+fi
 
 cd /
 python3 /overlay/apply_overlay.py | grep -v '^  \(BASE\|NEW\) ' || true

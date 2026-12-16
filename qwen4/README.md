@@ -1,7 +1,7 @@
 # qwen4: Radiance gfx1201 overlay for Qwen4-35B-A3B MXFP4 + DFlash2
 
 Full Radiance `gfx1201` (dual Radeon AI PRO R9700, TP=2) overlay on top of
-`vllm/vllm-openai-rocm:qwen4` (`v0.35.0.dev0`, commit `683f0b06219e`), following the same
+`vllm/vllm-openai-rocm:v0.35.0` (stable `v0.35.0` with native `gfx1201` `_C*.so`), following the same
 architecture as `../vnext/` while keeping `../vnext/` untouched on `v0.34.0` for DaisyRose-27B.
 
 ## Recommended Checkpoints (Hugging Face)
@@ -46,7 +46,7 @@ PREPARE_ONLY=1 DETACH=0 ./serve.sh                              # Build kernels 
 
 ## API Endpoints (OpenAI + Anthropic Messages)
 
-`vllm/vllm-openai-rocm:qwen4` (`v0.35.0.dev0`) serves both **OpenAI-compatible** (`/v1/chat/completions`) and **Anthropic Messages API** (`/v1/messages`, `/v1/messages/count_tokens`) endpoints on the same port (`8080`):
+`vllm/vllm-openai-rocm:v0.35.0` serves both **OpenAI-compatible** (`/v1/chat/completions`) and **Anthropic Messages API** (`/v1/messages`, `/v1/messages/count_tokens`) endpoints on the same port (`8080`):
 
 ```bash
 # Anthropic Messages API (works with Anthropic SDK & Claude Code)
