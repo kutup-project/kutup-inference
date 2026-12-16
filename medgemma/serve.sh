@@ -40,10 +40,10 @@ if [ ! -d "$R4D_SRC" ]; then
   mv "$tmp" "$R4D_SRC"
 fi
 
-# Extract gfx1201-enabled vLLM _C*.so once if missing
-if [ ! -f "$GFX1201_SO/_C.abi3.so" ]; then
+# Extract gfx1201-enabled vLLM _C*.so only if the base image omits gfx1201 (e.g. legacy :qwen4 dev tag)
+mkdir -p "$GFX1201_SO"
+if [[ "$IMAGE" == *:qwen4 ]] && [ ! -f "$GFX1201_SO/_C.abi3.so" ]; then
   echo "[radiance-medgemma] extracting gfx1201 _C*.so from $NIGHTLY_SO_IMAGE into $GFX1201_SO" >&2
-  mkdir -p "$GFX1201_SO"
   docker run --rm --entrypoint bash -v "$GFX1201_SO:/out" "$NIGHTLY_SO_IMAGE" -c \
     'cp /usr/local/lib/python3.14/dist-packages/vllm/{_C.abi3.so,_C_stable_libtorch.abi3.so,_moe_C_stable_libtorch.abi3.so,_rocm_C.abi3.so} /out/'
 fi
@@ -65,9 +65,11 @@ if [ ! -f /build/r4d.so ]; then
   ( cd /build/r4d-src && rm -f ./*.o r4d.so && GFX_ARCH=gfx1201 OUT=/build/r4d.so.tmp ./build.sh && mv /build/r4d.so.tmp /build/r4d.so )
 fi
 cp /build/radiance_mxfp4_fp8.so /build/r4d.so "$SP"/
-for so in _C.abi3.so _C_stable_libtorch.abi3.so _moe_C_stable_libtorch.abi3.so _rocm_C.abi3.so; do
-  [ -f "/gfx1201-so/$so" ] && cp "/gfx1201-so/$so" "$SP/vllm/$so"
-done
+if ! grep -qa gfx1201 "$SP/vllm/_C.abi3.so"; then
+  for so in _C.abi3.so _C_stable_libtorch.abi3.so _moe_C_stable_libtorch.abi3.so _rocm_C.abi3.so; do
+    [ -f "/gfx1201-so/$so" ] && cp "/gfx1201-so/$so" "$SP/vllm/$so"
+  done
+fi
 python3 /overlay/apply_overlay.py | grep -v "^  \(BASE\|NEW\) " || true
 ARGS=()
 [ "${TOOLS:-1}" = 1 ] && ARGS+=(--enable-auto-tool-choice --tool-call-parser "$TOOL_PARSER")
