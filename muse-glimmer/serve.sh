@@ -2,10 +2,12 @@
 # Serve Muse-Glimmer-1.5-30B MXFP4 (+ optional DFlash-2 assistant) with Radiance gfx1201 kernels
 # (radiance_mxfp4_fp8.so + r4d.so) on one or two AMD Radeon AI PRO R9700 (gfx1201).
 #
-#   ./serve.sh                                  Muse-Glimmer-1.5-30B-Quark-AWQ-MXFP4 + DFlash-2 FP8 (K=15), TP=2, port 8080
+#   ./serve.sh                                  Muse-Glimmer-1.5-30B-Quark-AWQ-MXFP4 + DFlash-2 MXFP4 (K=7), TP=2, port 8080
+#   DRAFTER=Muse-Glimmer-1.5-30B-assistant-FP8 ./serve.sh       FP8 drafter variant
 #   MODEL=Muse-Glimmer-1.5-30B-Quark-MXFP4-FP8Attn ./serve.sh   FP8 attention variant
 #   DRAFTER= ./serve.sh                         No speculative decoding
-#   GPUS=0 ./serve.sh                           Single R9700 (TP=1)
+#   GPUS=0 ./serve.sh                           Single R9700 (TP=1, 128K ctx, no drafter)
+#   GPUS=0 DRAFTER=Muse-Glimmer-1.5-30B-assistant-MXFP4 MAXLEN=65536 ./serve.sh  Single R9700 + specdec
 #   MODELS=/path ./serve.sh                     Checkpoint directory (default ~/models)
 #   DRY_RUN=1 ./serve.sh                        Print docker command without running
 set -euo pipefail
@@ -22,7 +24,7 @@ if [ "$TP" = 1 ]; then
   DRAFTER=${DRAFTER-}
   MAXLEN=${MAXLEN:-131072}; MAXSEQS=${MAXSEQS:-4}; CHUNK=${CHUNK:-4096}
 else
-  DRAFTER=${DRAFTER-Muse-Glimmer-1.5-30B-assistant-FP8}
+  DRAFTER=${DRAFTER-Muse-Glimmer-1.5-30B-assistant-MXFP4}
   MAXLEN=${MAXLEN:-auto}; MAXSEQS=${MAXSEQS:-8}; CHUNK=${CHUNK:-8192}
 fi
 GPU_UTIL=${GPU_UTIL:-0.90}
@@ -36,7 +38,8 @@ R4D_SRC=${R4D_SRC:-$HOME/.cache/radiance-libr4d/b9e42ab-rx9}
 if [ -z "${SPEC+x}" ]; then
   if [ -n "$DRAFTER" ]; then
     [ -d "$MODELS/$DRAFTER" ] || die "drafter not found: $MODELS/$DRAFTER (set DRAFTER= for none)"
-    SPEC='{"method":"dflash","model":"/models/'"$DRAFTER"'","num_speculative_tokens":15,"kv_cache_dtype":"bfloat16","attention_backend":"TRITON_ATTN","draft_sample_method":"greedy"}'
+    SPEC_K=${SPEC_K:-7}
+    SPEC='{"method":"dflash","model":"/models/'"$DRAFTER"'","num_speculative_tokens":'"$SPEC_K"',"kv_cache_dtype":"bfloat16","attention_backend":"TRITON_ATTN","draft_sample_method":"greedy"}'
   else
     SPEC=
   fi
@@ -99,12 +102,9 @@ CMD=(docker run --name "$NAME" --privileged --ipc host --network host --shm-size
   --cap-add SYS_PTRACE --security-opt seccomp=unconfined
   --device /dev/kfd --device /dev/dri
   --group-add "$(getent group video | cut -d: -f3)" --group-add "$(getent group render | cut -d: -f3)"
+  --env-file "$HERE/radiance.env" ${ENVX:+--env-file "$ENVX"}
   -e ROCR_VISIBLE_DEVICES="$GPUS" -e HIP_VISIBLE_DEVICES="$HIP_IDS"
-  -e HSA_ENABLE_IPC_MODE_LEGACY=0 -e VLLM_ROCM_USE_AITER=0 -e VLLM_ROCM_USE_AITER_CUSTOM_AR=0
-  -e NCCL_PROTO=Simple -e RADIANCE_GFX_ARCH=gfx1201 -e PYTORCH_TUNABLEOP_ENABLED=0
-  -e RADIANCE_USE_R4D=1 -e RADIANCE_USE_R4D_AR="${R4D_AR:-1}"
-  -e RADIANCE_MXFP4=1 -e RADIANCE_MXFP4_W4A8=1 -e RADIANCE_MXFP4_W4A8_MIN_M=0
-  -e RADIANCE_MXFP4_DECODE_MAX_M=64 -e RADIANCE_MXFP4_WPERM=1
+  -e RADIANCE_USE_R4D_AR="${R4D_AR:-1}"
   -e VLLM_CACHE_ROOT=/cache/vllm -e TORCHINDUCTOR_CACHE_DIR=/cache/inductor
   -e TRITON_CACHE_DIR=/cache/triton -e AITER_ROOT_DIR=/cache/aiter
   -e MODEL="$MODEL" -e SERVED_NAMES="$SERVED_NAMES" -e HOST="$HOST" -e PORT="$PORT"
