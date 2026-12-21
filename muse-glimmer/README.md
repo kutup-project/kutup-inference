@@ -21,22 +21,23 @@ GPUS=0 DRAFTER= ./muse-glimmer/serve.sh                                   # 1× 
 MODEL=Muse-Glimmer-1.5-30B-Quark-MXFP4-FP8Attn ./muse-glimmer/serve.sh    # FP8 attention variant on 2× R9700
 ```
 
-## Verified Results (Radeon AI PRO R9700, `gfx1201`, BF16 KV cache)
+## Verified Results (Radeon AI PRO R9700, `gfx1201`)
 
-| Hardware | Checkpoint | Drafter | Weights / GPU | Context | KV Pool (VRAM) | Cold Prefill (7.3K–8.5K) | Short/Cached TTFT | Decode (1 stream, T=0) | 8 Concurrent | Vision & Tools |
+| Hardware | Checkpoint | Drafter & KV | Weights / GPU | Context | KV Pool (VRAM) | Cold Prefill (7.3K–8.5K) | Short/Cached TTFT | Decode (1 stream, T=0) | 8 Concurrent | Vision & Tools |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|:---:|
-| **2× R9700 (TP=2)** | `Quark-AWQ-MXFP4` | `assistant-MXFP4` (DFlash-2 K=7 + `radiance.env`) | `13.4 GiB` | `1,048,576` | **`1,390,188 tok`** (`1.33× @ 1M`) | **`2,936 tok/s`** (`2.49s`) | **`0.12s`** | **`115.0 tok/s`** | **`407.7 tok/s`** (`51.0`/stream) | **PASS** |
-| **1× R9700 (TP=1)** | `Quark-AWQ-MXFP4` | `assistant-MXFP4` (DFlash-2 K=7 + `EMBED_HOST=1`) | `20.9 GiB` | `131,072` | **`156,503 tok`** (`1.19× @ 128K`) | **`2,070 tok/s`** (`3.53s`) | **`0.23s`** | **`44.0 tok/s`** | **`135.5 tok/s`** (`16.9`/stream) | **PASS** |
-| **1× R9700 (TP=1)** | `Quark-AWQ-MXFP4` | None (`DRAFTER=`) | `21.71 GiB` | `131,072` | **`265,147 tok`** (`2.02× @ 128K`) | **`2,677 tok/s`** (`3.20s`) | **`0.28s`** | **`16.0 tok/s`** | — | **PASS** |
-| **1× R9700 (TP=1)** | `Quark-MXFP4-FP8Attn` | None (`DRAFTER=`) | `22.99 GiB` | `65,536` | **`153,076 tok`** (`2.34× @ 64K`) | **`1,975 tok/s`** (`4.34s`) | — | **`15.4 tok/s`** | — | **PASS** |
+| **2× R9700 (TP=2)** | `Quark-AWQ-MXFP4` | `assistant-MXFP4` (K=7) + **FP8 KV** + `EMBED_HOST=1` | `12.1 GiB` | `1,048,576` | **`2,653,671 tok`** (`2.53× @ 1M`, `9.75G/GPU`) | **`2,905 tok/s`** (`2.52s`) | **`0.13s`** | **`124.7 tok/s`** | **`428.9 tok/s`** (`53.6`/stream) | **PASS** |
+| **2× R9700 (TP=2)** | `Quark-AWQ-MXFP4` | `assistant-MXFP4` (K=7) + BF16 KV (`KV_DTYPE=auto`) | `13.4 GiB` | `1,048,576` | **`1,390,188 tok`** (`1.33× @ 1M`) | **`2,967 tok/s`** (`2.47s`) | **`0.12s`** | **`114.9 tok/s`** | **`404.9 tok/s`** (`50.6`/stream) | **PASS** |
+| **1× R9700 (TP=1)** | `Quark-AWQ-MXFP4` | `assistant-MXFP4` (K=7) + BF16 KV + `EMBED_HOST=1` | `20.9 GiB` | `131,072` | **`156,503 tok`** (`1.19× @ 128K`) | **`2,070 tok/s`** (`3.53s`) | **`0.23s`** | **`44.0 tok/s`** | **`135.5 tok/s`** (`16.9`/stream) | **PASS** |
+| **1× R9700 (TP=1)** | `Quark-AWQ-MXFP4` | None (`DRAFTER=`) + BF16 KV | `21.71 GiB` | `131,072` | **`265,147 tok`** (`2.02× @ 128K`) | **`2,677 tok/s`** (`3.20s`) | **`0.28s`** | **`16.0 tok/s`** | — | **PASS** |
+| **1× R9700 (TP=1)** | `Quark-MXFP4-FP8Attn` | None (`DRAFTER=`) + BF16 KV | `22.99 GiB` | `65,536` | **`153,076 tok`** (`2.34× @ 64K`) | **`1,975 tok/s`** (`4.34s`) | — | **`15.4 tok/s`** | — | **PASS** |
 
-### Optimization breakdown (`2× R9700`, `TP=2`, identical greedy output)
-- Stock Radiance MXFP4 + DFlash-2 FP8 (`K=15`, BF16 `lm_head`): `56.9 tok/s` 1-stream / `172.6 tok/s` 8× / `1,454 tok/s` prefill
+### Optimization breakdown (`2× R9700`, `TP=2`)
+- Stock Radiance MXFP4 + DFlash-2 FP8 (`K=15`, BF16 `lm_head`, BF16 KV): `56.9 tok/s` 1-stream / `172.6 tok/s` 8× / `1,454 tok/s` prefill
 - + `RADIANCE_FAST_DRAFT=1` + `RADIANCE_VERIFY_HEAD=1` (`int2` 202K vocab head, `0.18 GiB/rank`, exact rerank): **`101.0 tok/s`** 1-stream (+78%) / `201.1 tok/s` 8×
 - + `RADIANCE_DYNAMIC_WIDTH=1` + `RADIANCE_BUSY_PREFILL_MIN_TOKENS=3328`: **`101.0 tok/s`** 1-stream / **`337.0 tok/s`** 8× (+95%)
 - + `SPEC_K=7` + `Muse-Glimmer-1.5-30B-assistant-MXFP4` (`281/281` native MXFP4): **`114.1 tok/s`** 1-stream / **`407.5 tok/s`** 8×
 - + `RADIANCE_AR_MAX_KB=114688` (keeps 8192-tok × 6656 `106.5 MB` prefill chunks on R4D WHT6 instead of NCCL) + `DECODE_BK=128` + `RERANK=128`: **`114.9 tok/s`** 1-stream (**2.02×**) / **`404.9 tok/s`** 8× (**2.35×**) / **`2,967 tok/s`** prefill (**2.04×**)
-- Optional `KV_DTYPE=fp8` (`--kv-cache-dtype fp8`): **1.95× KV capacity** (`2.31M` tokens @ `KV_MEM=8.5G`, `2.21× @ 1M`) and **`124.8 tok/s`** 1-stream decode (`362.5 tok/s` 8×, `2,014 tok/s` cold prefill; uncalibrated `q_scale=1.0`, verified on 25K NIAH + tool calling)
+- + `KV_DTYPE=fp8` + `RADIANCE_EMBED_HOST=1` (`1.25 GiB/GPU` freed bit-exact to DDR5 RAM): **`124.7 tok/s`** 1-stream (**2.19×**) / **`428.9 tok/s`** 8× (**2.48×**) / **`2,905 tok/s`** prefill / **`2,653,671` KV tokens (`2.53× @ 1M`)** (verified on 25K NIAH, arithmetic, and tool calling; pass `KV_DTYPE=auto` for BF16 KV)
 
 > **Notes:**
 > - `muse-glimmer/serve.sh` loads `muse-glimmer/radiance.env` and enables `--reasoning-parser muse_glimmer` and `--enable-auto-tool-choice --tool-call-parser muse_glimmer` by default.
