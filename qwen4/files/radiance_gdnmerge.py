@@ -196,38 +196,39 @@ def merge_model(model) -> None:
     # fp8-stream epilogue contract (env-gated inside). AFTER _merge_one has run on every GDN
     # module would be ideal, but install only reads _rad_merged which _merge_one sets -- so it
     # must run at the END of merge_model; see the deferred call below.
-    if not ENABLED:
-        return
-    # Fragment order (RADIANCE_MXFP4_WPERM=1) is fine to merge: permute_w is tile-local along N
-    # (16-row blocks, outermost axis is the n-tile), so cat(permute(A), permute(B)) is exactly
-    # permute(cat(A, B)) whenever both N are multiples of 16 -- which _merge_one already gates.
-    # This used to refuse as unmeasured; measured equivalent 2026-08-29 (tier7-era serving A/B).
     try:
-        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-            QwenGatedDeltaNetAttention,
-        )
-    except Exception as e:                              # noqa: BLE001
-        _log(f"not a GDN model, skipping: {e!r}")
-        return
-
-    n = skipped = 0
-    for m in model.modules():
-        if not isinstance(m, QwenGatedDeltaNetAttention):
-            continue
+        if not ENABLED:
+            return
+        # Fragment order (RADIANCE_MXFP4_WPERM=1) is fine to merge: permute_w is tile-local along N
+        # (16-row blocks, outermost axis is the n-tile), so cat(permute(A), permute(B)) is exactly
+        # permute(cat(A, B)) whenever both N are multiples of 16 -- which _merge_one already gates.
+        # This used to refuse as unmeasured; measured equivalent 2026-08-29 (tier7-era serving A/B).
         try:
-            if _merge_one(m):
-                n += 1
-            else:
+            from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+                QwenGatedDeltaNetAttention,
+            )
+        except Exception as e:                              # noqa: BLE001
+            _log(f"not a GDN model, skipping: {e!r}")
+            return
+
+        n = skipped = 0
+        for m in model.modules():
+            if not isinstance(m, QwenGatedDeltaNetAttention):
+                continue
+            try:
+                if _merge_one(m):
+                    n += 1
+                else:
+                    skipped += 1
+            except Exception as e:                          # noqa: BLE001
                 skipped += 1
-        except Exception as e:                          # noqa: BLE001
-            skipped += 1
-            _log(f"merge failed on {getattr(m, 'prefix', '?')}, left unmerged: {e!r}")
-    _log(f"merged {n} GDN layers ({2 * n} launches/forward removed), {skipped} left unmerged")
-    # fp8-stream epilogue contract (radiance_arnq, env-gated inside). Runs only down here, after
-    # every GDN module carries its _rad_merged marker: the installer's consumer check reads it.
-    # Consequence: RADIANCE_FP8_STREAM needs RADIANCE_GDN_MERGE_INPROJ=1, which is the default.
-    try:
-        import radiance_arnq
-        radiance_arnq.install(model)
-    except Exception as e:                              # noqa: BLE001
-        _log(f"fp8-stream install failed, serving without it: {e!r}")
+                _log(f"merge failed on {getattr(m, 'prefix', '?')}, left unmerged: {e!r}")
+        _log(f"merged {n} GDN layers ({2 * n} launches/forward removed), {skipped} left unmerged")
+    finally:
+        # fp8-stream / standalone silu_mul_quant epilogue contract (radiance_arnq, env-gated inside).
+        # Runs after GDN merges when enabled, and also on non-GDN models (e.g. Muse-Glimmer).
+        try:
+            import radiance_arnq
+            radiance_arnq.install(model)
+        except Exception as e:                              # noqa: BLE001
+            _log(f"fp8-stream install failed, serving without it: {e!r}")

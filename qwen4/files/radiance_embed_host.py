@@ -95,8 +95,11 @@ def _view_fn():
 
 def _target_embedding(model):
     lm = model.get_language_model() if hasattr(model, "get_language_model") else model
-    inner = getattr(lm, "model", None)
-    return lm, getattr(inner, "embed_tokens", None) if inner is not None else None
+    emb = getattr(lm, "embed_tokens", None)
+    if emb is None:
+        inner = getattr(lm, "model", None)
+        emb = getattr(inner, "embed_tokens", None) if inner is not None else None
+    return lm, emb
 
 
 def _refusal(model, lm, emb):

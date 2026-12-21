@@ -6,8 +6,8 @@
 #   DRAFTER=Muse-Glimmer-1.5-30B-assistant-FP8 ./serve.sh       FP8 drafter variant
 #   MODEL=Muse-Glimmer-1.5-30B-Quark-MXFP4-FP8Attn ./serve.sh   FP8 attention variant
 #   DRAFTER= ./serve.sh                         No speculative decoding
-#   GPUS=0 ./serve.sh                           Single R9700 (TP=1, 128K ctx, no drafter)
-#   GPUS=0 DRAFTER=Muse-Glimmer-1.5-30B-assistant-MXFP4 MAXLEN=65536 ./serve.sh  Single R9700 + specdec
+#   GPUS=0 ./serve.sh                           Single R9700 (TP=1, 128K ctx, DFlash-2 MXFP4 K=7 + host embed_tokens)
+#   GPUS=0 DRAFTER= ./serve.sh                  Single R9700 (TP=1, 128K ctx, no drafter, 265K KV)
 #   MODELS=/path ./serve.sh                     Checkpoint directory (default ~/models)
 #   DRY_RUN=1 ./serve.sh                        Print docker command without running
 set -euo pipefail
@@ -21,10 +21,12 @@ SERVED_NAMES=${SERVED_NAMES:-Muse-Glimmer-1.5-30B}
 NAME=${NAME:-radiance-muse-glimmer}; PORT=${PORT:-8080}; HOST=${HOST:-0.0.0.0}; GPUS=${GPUS:-0,1}
 TP=$(awk -F, '{print NF}' <<<"$GPUS")
 if [ "$TP" = 1 ]; then
-  DRAFTER=${DRAFTER-}
+  DRAFTER=${DRAFTER-Muse-Glimmer-1.5-30B-assistant-MXFP4}
+  EMBED_HOST=${RADIANCE_EMBED_HOST:-1}
   MAXLEN=${MAXLEN:-131072}; MAXSEQS=${MAXSEQS:-4}; CHUNK=${CHUNK:-4096}
 else
   DRAFTER=${DRAFTER-Muse-Glimmer-1.5-30B-assistant-MXFP4}
+  EMBED_HOST=${RADIANCE_EMBED_HOST:-0}
   MAXLEN=${MAXLEN:-auto}; MAXSEQS=${MAXSEQS:-8}; CHUNK=${CHUNK:-8192}
 fi
 GPU_UTIL=${GPU_UTIL:-0.90}
@@ -105,6 +107,7 @@ CMD=(docker run --name "$NAME" --privileged --ipc host --network host --shm-size
   --env-file "$HERE/radiance.env" ${ENVX:+--env-file "$ENVX"}
   -e ROCR_VISIBLE_DEVICES="$GPUS" -e HIP_VISIBLE_DEVICES="$HIP_IDS"
   -e RADIANCE_USE_R4D_AR="${R4D_AR:-1}"
+  -e RADIANCE_EMBED_HOST="$EMBED_HOST"
   -e VLLM_CACHE_ROOT=/cache/vllm -e TORCHINDUCTOR_CACHE_DIR=/cache/inductor
   -e TRITON_CACHE_DIR=/cache/triton -e AITER_ROOT_DIR=/cache/aiter
   -e MODEL="$MODEL" -e SERVED_NAMES="$SERVED_NAMES" -e HOST="$HOST" -e PORT="$PORT"

@@ -42,6 +42,9 @@ import torch
 ENABLED = os.environ.get("RADIANCE_FP8_STREAM", "0") == "1"
 # TP=1 only: the epilogue contract without an all-reduce in it. Never consulted at TP>=2.
 ENABLED_TP1 = os.environ.get("RADIANCE_FP8_STREAM_TP1", "1") == "1"
+# Standalone fused silu(gate)*up + per-token FP8 quant for standard SwiGLU MLPs (e.g. Muse-Glimmer)
+# that cannot use the full AR+RMSNorm stream (sandwich norms / aux taps).
+SILU_MUL_QUANT = os.environ.get("RADIANCE_SILU_MUL_QUANT", "0") == "1"
 
 
 def _log(msg):
@@ -268,7 +271,30 @@ def _consumers_ok(layer) -> bool:
     return _linear_is_ours(layer.mlp.gate_up_proj)
 
 
+def _install_silu_mul_quant(model) -> None:
+    """Replace SiluAndMul with _SiluMulQuant on any SwiGLU MLP feeding a Radiance MXFP4 down_proj."""
+    n_act = 0
+    for m in model.modules():
+        act = getattr(m, "act_fn", None)
+        down = getattr(m, "down_proj", None)
+        if act is None or down is None or isinstance(act, _SiluMulQuant):
+            continue
+        if type(act).__name__ != "SiluAndMul":
+            continue
+        if not _linear_is_ours(down):
+            continue
+        n_part = getattr(down, "input_size_per_partition", 0)
+        if n_part <= 0 or (n_part % 16) != 0 or n_part > 20480:
+            continue
+        m.act_fn = _SiluMulQuant()
+        n_act += 1
+    if n_act:
+        _log(f"standalone silu_mul_quant installed on {n_act} SwiGLU MLP layers")
+
+
 def install(model) -> None:
+    if SILU_MUL_QUANT and not ENABLED:
+        _install_silu_mul_quant(model)
     if not ENABLED:
         return
     try:
