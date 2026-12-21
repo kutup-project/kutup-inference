@@ -5,7 +5,7 @@ Serves Meta's **Muse-Glimmer-1.5-30B** (dense 29.8B, Apache 2.0, 1M context, mul
 ## Checkpoints
 - **Recommended (default):** [`kutup-project/Muse-Glimmer-1.5-30B-Quark-AWQ-MXFP4`](https://huggingface.co/kutup-project/Muse-Glimmer-1.5-30B-Quark-AWQ-MXFP4) (`21.7 GiB`, AWQ-smoothed OCP MXFP4 across all 52 language layers; BF16 vision tower + `lm_head`)
 - **FP8 Attention variant:** [`kutup-project/Muse-Glimmer-1.5-30B-Quark-MXFP4-FP8Attn`](https://huggingface.co/kutup-project/Muse-Glimmer-1.5-30B-Quark-MXFP4-FP8Attn) (`23.0 GiB`, MXFP4 MLP + FP8 E4M3 Attention)
-- **DFlash-2 Speculative Drafter (TP=2 default):** [`kutup-project/Muse-Glimmer-1.5-30B-assistant-FP8`](https://huggingface.co/kutup-project/Muse-Glimmer-1.5-30B-assistant-FP8) (`3.0 GiB`, 36 linear layers in FP8; conv/candidate-selector/codebooks preserved in BF16)
+- **DFlash-2 Speculative Drafter (TP=2 default):** [`kutup-project/Muse-Glimmer-1.5-30B-assistant-FP8`](https://huggingface.co/kutup-project/Muse-Glimmer-1.5-30B-assistant-FP8) (`3.0 GiB`, 36 linear layers in FP8; conv/candidate-selector/codebooks preserved in BF16) — or [`kutup-project/Muse-Glimmer-1.5-30B-assistant-MXFP4`](https://huggingface.co/kutup-project/Muse-Glimmer-1.5-30B-assistant-MXFP4) (`1.7 GiB`, OCP MXFP4)
 
 ## Serve
 
