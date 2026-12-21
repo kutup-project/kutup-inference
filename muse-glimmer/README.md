@@ -35,7 +35,8 @@ MODEL=Muse-Glimmer-1.5-30B-Quark-MXFP4-FP8Attn ./muse-glimmer/serve.sh    # FP8 
 - + `RADIANCE_FAST_DRAFT=1` + `RADIANCE_VERIFY_HEAD=1` (`int2` 202K vocab head, `0.18 GiB/rank`, exact rerank): **`101.0 tok/s`** 1-stream (+78%) / `201.1 tok/s` 8×
 - + `RADIANCE_DYNAMIC_WIDTH=1` + `RADIANCE_BUSY_PREFILL_MIN_TOKENS=3328`: **`101.0 tok/s`** 1-stream / **`337.0 tok/s`** 8× (+95%)
 - + `SPEC_K=7` + `Muse-Glimmer-1.5-30B-assistant-MXFP4` (`281/281` native MXFP4): **`114.1 tok/s`** 1-stream / **`407.5 tok/s`** 8×
-- + `RADIANCE_AR_MAX_KB=114688` (keeps 8192-tok × 6656 `106.5 MB` prefill chunks on R4D WHT6 instead of NCCL) + `DECODE_BK=128` + `RERANK=128` + `RADIANCE_SILU_MUL_QUANT=1` (52 fused SwiGLU MLPs): **`115.0 tok/s`** 1-stream (**2.02×**) / **`407.7 tok/s`** 8× (**2.36×**) / **`2,936 tok/s`** prefill (**2.02×**)
+- + `RADIANCE_AR_MAX_KB=114688` (keeps 8192-tok × 6656 `106.5 MB` prefill chunks on R4D WHT6 instead of NCCL) + `DECODE_BK=128` + `RERANK=128`: **`114.9 tok/s`** 1-stream (**2.02×**) / **`404.9 tok/s`** 8× (**2.35×**) / **`2,967 tok/s`** prefill (**2.04×**)
+- Optional `KV_DTYPE=fp8` (`--kv-cache-dtype fp8`): **1.95× KV capacity** (`2.31M` tokens @ `KV_MEM=8.5G`, `2.21× @ 1M`) and **`124.8 tok/s`** 1-stream decode (`362.5 tok/s` 8×, `2,014 tok/s` cold prefill; uncalibrated `q_scale=1.0`, verified on 25K NIAH + tool calling)
 
 > **Notes:**
 > - `muse-glimmer/serve.sh` loads `muse-glimmer/radiance.env` and enables `--reasoning-parser muse_glimmer` and `--enable-auto-tool-choice --tool-call-parser muse_glimmer` by default.

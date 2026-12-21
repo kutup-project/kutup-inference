@@ -30,6 +30,7 @@ else
   MAXLEN=${MAXLEN:-auto}; MAXSEQS=${MAXSEQS:-8}; CHUNK=${CHUNK:-8192}
 fi
 GPU_UTIL=${GPU_UTIL:-0.90}
+KV_DTYPE=${KV_DTYPE:-auto}
 VIDEO=${VIDEO:-0}
 KV_MEM=${KV_MEM:-}; KV_OFFLOAD_GB=${KV_OFFLOAD_GB:-0}
 TOOLS=${TOOLS:-1}; TOOL_PARSER=${TOOL_PARSER:-muse_glimmer}; REASONING_PARSER=${REASONING_PARSER:-muse_glimmer}
@@ -96,7 +97,7 @@ exec vllm serve "/models/$MODEL" --served-model-name $SERVED_NAMES \
   --gpu-memory-utilization "$GPU_UTIL" \
   --max-num-seqs "$MAXSEQS" \
   --max-num-batched-tokens "$CHUNK" \
-  --kv-cache-dtype auto \
+  --kv-cache-dtype "$KV_DTYPE" \
   --enable-prefix-caching "${ARGS[@]}" ${EXTRA:-}
 '
 
@@ -112,7 +113,7 @@ CMD=(docker run --name "$NAME" --privileged --ipc host --network host --shm-size
   -e TRITON_CACHE_DIR=/cache/triton -e AITER_ROOT_DIR=/cache/aiter
   -e MODEL="$MODEL" -e SERVED_NAMES="$SERVED_NAMES" -e HOST="$HOST" -e PORT="$PORT"
   -e TP="$TP" -e MAXLEN="$MAXLEN" -e MAXSEQS="$MAXSEQS" -e CHUNK="$CHUNK"
-  -e GPU_UTIL="$GPU_UTIL" -e KV_MEM="$KV_MEM" -e KV_OFFLOAD_GB="$KV_OFFLOAD_GB" -e VIDEO="$VIDEO"
+  -e GPU_UTIL="$GPU_UTIL" -e KV_DTYPE="$KV_DTYPE" -e KV_MEM="$KV_MEM" -e KV_OFFLOAD_GB="$KV_OFFLOAD_GB" -e VIDEO="$VIDEO"
   -e SPEC="$SPEC" -e TOOLS="$TOOLS" -e TOOL_PARSER="$TOOL_PARSER" -e REASONING_PARSER="$REASONING_PARSER"
   -e EXTRA="${EXTRA:-}"
   -v "$MODELS:/models:ro" -v "$REPO:/patches:ro" -v "$QWEN4:/overlay:ro"
