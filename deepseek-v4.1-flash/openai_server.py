@@ -498,7 +498,7 @@ def main() -> None:
     p.add_argument("--profile", default="/home/aa/_e/development/kutup-project/kutup-strata/data/profiles/deepseek41-40x384.prof")
     p.add_argument("--served-model-name", default="DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
     p.add_argument("--gpus", default="0,1")
-    p.add_argument("--max-context", type=int, default=32768)
+    p.add_argument("--max-context", type=int, default=1048576)
     p.add_argument("--kv", default="fp8")
     p.add_argument("--vram-reserve-mib", type=int, default=2048)
     p.add_argument("--threads", type=int, default=0)
