@@ -59,7 +59,7 @@ if [ "${SKIP_DSPARK:-0}" != "1" ]; then
 fi
 
 echo "[4/4] Converting official shards -> ${OUT_PACK}..."
-PYTHONPATH="${CONV_DIR}" uv run --with numpy --with safetensors python3 "${CONV_DIR}/convert.py" \
+PYTHONPATH="${CONV_DIR}" uv run --with numpy --with safetensors --with regex python3 "${CONV_DIR}/convert.py" \
   --gguf "${FIRST_SHARD}" \
   "${EXTRA_ARGS[@]}" \
   --out "${OUT_PACK}" \
