@@ -90,6 +90,8 @@ class Ds41Backend:
             cmd += ["--threads", str(self.args.threads)]
         if self.args.profile and Path(self.args.profile).exists():
             cmd += ["--profile", self.args.profile]
+        if self.args.user_profile:
+            cmd += ["--user-profile", self.args.user_profile]
         if self.args.dspark:
             cmd += ["--dspark", "--dspark-experts", str(self.args.dspark_experts), "--dspark-drafts", str(self.args.dspark_drafts)]
             if self.args.dspark_profile and Path(self.args.dspark_profile).exists():
@@ -496,6 +498,7 @@ def main() -> None:
     p.add_argument("--model", required=True)
     p.add_argument("--tokenizer-dir", default="/home/aa/_e/inference/models/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-Basalt/tokenizer")
     p.add_argument("--profile", default="/home/aa/_e/development/kutup-project/kutup-strata/data/profiles/deepseek41-40x384.prof")
+    p.add_argument("--user-profile", default="")
     p.add_argument("--served-model-name", default="DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
     p.add_argument("--gpus", default="0,1")
     p.add_argument("--max-context", type=int, default=1048576)

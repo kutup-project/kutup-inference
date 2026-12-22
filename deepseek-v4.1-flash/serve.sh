@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BINARY="${DS41_BINARY:-/home/aa/_e/development/kutup-project/kutup-strata/build-hip/src/deepseek41/strata-ds41}"
 MODEL="${DS41_MODEL:-/home/aa/_e/inference/models/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-Basalt/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt}"
 PROFILE="${DS41_PROFILE:-/home/aa/_e/development/kutup-project/kutup-strata/data/profiles/deepseek41-40x384.prof}"
+USER_PROFILE="${DS41_USER_PROFILE:-${HOME}/.cache/kutup-strata/ds41-user.prof}"
 TOK_DIR="${DS41_TOK_DIR:-/home/aa/_e/inference/models/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-Basalt/tokenizer}"
 GPUS="${DS41_GPUS:-0,1}"
 MAX_CTX="${DS41_MAX_CTX:-1048576}"
@@ -28,6 +29,7 @@ exec uv run --with regex --with jinja2 --with fastapi --with uvicorn \
   --model "${MODEL}" \
   --tokenizer-dir "${TOK_DIR}" \
   --profile "${PROFILE}" \
+  --user-profile "${USER_PROFILE}" \
   --served-model-name "${SERVED_NAME}" \
   --gpus "${GPUS}" \
   --max-context "${MAX_CTX}" \
