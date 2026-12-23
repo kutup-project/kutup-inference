@@ -158,7 +158,7 @@ def _(gu):
 @torch.library.custom_op("radiance::sandwich_rms_quant", mutates_args=())
 def sandwich_rms_quant(y: torch.Tensor, residual: torch.Tensor, w_post: torch.Tensor,
                        w_pre: torch.Tensor, eps_post: float,
-                       eps_pre: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                       eps_pre: float, uses: int = 1) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     M, K = y.shape
     y = y.contiguous()
     residual = residual.contiguous()
@@ -176,12 +176,12 @@ def sandwich_rms_quant(y: torch.Tensor, residual: torch.Tensor, w_post: torch.Te
         q.data_ptr(), sc.data_ptr(), ro.data_ptr(), M, K, eps_post, eps_pre,
         stream, 1 if tiled else 0)
     if tiled:
-        _rm.a_tiled_register(q, M, K)
+        _rm.a_tiled_register(q, M, K, uses)
     return q, sc, ro
 
 
 @sandwich_rms_quant.register_fake
-def _(y, residual, w_post, w_pre, eps_post, eps_pre):
+def _(y, residual, w_post, w_pre, eps_post, eps_pre, uses=1):
     M, K = y.shape
     return (torch.empty((M, K), dtype=torch.float8_e4m3fn, device=y.device),
             torch.empty((M,), dtype=torch.float32, device=y.device),
@@ -381,12 +381,14 @@ def _muse_sandwich_forward(self, positions, hidden_states, residual):
     mlp_out = self.mlp((q_mlp, sc_mlp))
 
     if self._rad_sw_out:
+        # Next layer consumes q_nxt TWICE: self_attn.qkv_proj AND self_attn.output_gate_proj -> uses=2!
         q_nxt, sc_nxt, new_h = torch.ops.radiance.sandwich_rms_quant(
             mlp_out, res_mid,
             self.post_feedforward_layernorm.weight,
             self._rad_next_in_w,
             self.post_feedforward_layernorm.variance_epsilon,
             self._rad_next_in_eps,
+            2,
         )
         return new_h, (q_nxt, sc_nxt)
     new_h = res_mid + self.post_feedforward_layernorm(mlp_out)

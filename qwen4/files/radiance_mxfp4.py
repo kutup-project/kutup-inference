@@ -45,16 +45,21 @@ def a_tiled_wanted(M: int) -> bool:
     return A_TILED_MIN_M > 0 and M >= A_TILED_MIN_M
 
 
-def a_tiled_register(q, M: int, K: int) -> None:
-    _A_TILED[q.data_ptr()] = (M, K)
+def a_tiled_register(q, M: int, K: int, uses: int = 1) -> None:
+    _A_TILED[q.data_ptr()] = (M, K, uses)
 
 
 def a_tiled_take(q, M: int, K: int) -> bool:
-    ent = _A_TILED.pop(q.data_ptr(), None)
+    ent = _A_TILED.get(q.data_ptr(), None)
     if ent is None:
         return False
-    if ent != (M, K):
-        raise RuntimeError(f"radiance.mxfp4: tiled activation shape mismatch {ent} vs {(M, K)}")
+    em, ek, rem = ent
+    if (em, ek) != (M, K):
+        raise RuntimeError(f"radiance.mxfp4: tiled activation shape mismatch {(em, ek)} vs {(M, K)}")
+    if rem <= 1:
+        _A_TILED.pop(q.data_ptr(), None)
+    else:
+        _A_TILED[q.data_ptr()] = (em, ek, rem - 1)
     return True
 # Store the weight in WMMA fragment order rather than the checkpoint's [N, K/2]. A B fragment maps
 # lane l onto N row l&15, so in checkpoint order a half-wave reads sixteen rows K/2 bytes apart --
