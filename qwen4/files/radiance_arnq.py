@@ -45,6 +45,8 @@ ENABLED_TP1 = os.environ.get("RADIANCE_FP8_STREAM_TP1", "1") == "1"
 # Standalone fused silu(gate)*up + per-token FP8 quant for standard SwiGLU MLPs (e.g. Muse-Glimmer)
 # that cannot use the full AR+RMSNorm stream (sandwich norms / aux taps).
 SILU_MUL_QUANT = os.environ.get("RADIANCE_SILU_MUL_QUANT", "0") == "1"
+# Fused Gemma2-style sandwich norm epilogue (post_norm + res_add + next_norm + FP8 quant) for Muse-Glimmer.
+SANDWICH_QUANT = os.environ.get("RADIANCE_SANDWICH_QUANT", "0") == "1"
 
 
 def _log(msg):
@@ -151,6 +153,39 @@ def _(gu):
     M, N2 = gu.shape
     return (torch.empty((M, N2 // 2), dtype=torch.float8_e4m3fn, device=gu.device),
             torch.empty((M,), dtype=torch.float32, device=gu.device))
+
+
+@torch.library.custom_op("radiance::sandwich_rms_quant", mutates_args=())
+def sandwich_rms_quant(y: torch.Tensor, residual: torch.Tensor, w_post: torch.Tensor,
+                       w_pre: torch.Tensor, eps_post: float,
+                       eps_pre: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    M, K = y.shape
+    y = y.contiguous()
+    residual = residual.contiguous()
+    import radiance_mxfp4 as _rm
+    tiled = _rm.a_tiled_wanted(M)
+    if tiled:
+        q = torch.empty(((M + 15) // 16 * 16, K), dtype=torch.float8_e4m3fn, device=y.device)[:M]
+    else:
+        q = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=y.device)
+    sc = torch.empty((M,), dtype=torch.float32, device=y.device)
+    ro = torch.empty((M, K), dtype=residual.dtype, device=y.device)
+    stream = torch.cuda.current_stream().cuda_stream
+    _ext().launch_sandwich_rms_quant(
+        y.data_ptr(), residual.data_ptr(), w_post.data_ptr(), w_pre.data_ptr(),
+        q.data_ptr(), sc.data_ptr(), ro.data_ptr(), M, K, eps_post, eps_pre,
+        stream, 1 if tiled else 0)
+    if tiled:
+        _rm.a_tiled_register(q, M, K)
+    return q, sc, ro
+
+
+@sandwich_rms_quant.register_fake
+def _(y, residual, w_post, w_pre, eps_post, eps_pre):
+    M, K = y.shape
+    return (torch.empty((M, K), dtype=torch.float8_e4m3fn, device=y.device),
+            torch.empty((M,), dtype=torch.float32, device=y.device),
+            torch.empty((M, K), dtype=residual.dtype, device=y.device))
 
 
 class _SiluMulQuant(torch.nn.Module):
@@ -311,9 +346,114 @@ def _install_silu_mul_quant(model) -> None:
         _log(f"standalone silu_mul_quant installed on {n_act} SwiGLU MLP layers")
 
 
+def _col_parallel_tuple_forward(self, input_):
+    """vLLM v0.35+ ColumnParallelLinear.forward accepting either a Tensor or a pre-quantized (q, scale) tuple."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+    bias = self.bias if not self.skip_bias_add else None
+    output_parallel = self.quant_method.apply(self, input_, bias=bias)
+    if self.gather_output and self.tp_size > 1:
+        output = tensor_model_parallel_all_gather(output_parallel)
+    else:
+        output = output_parallel
+    if not self.return_bias:
+        return output
+    output_bias = self.bias if self.skip_bias_add else None
+    return output, output_bias
+
+
+def _muse_sandwich_forward(self, positions, hidden_states, residual):
+    """Fused sandwich-norm forward for MuseGlimmerDecoderLayer (103 fused sites/step, aux-tap safe)."""
+    res = hidden_states
+    if self._rad_sw_in:
+        # `residual` carries the previous layer's pre-quantized (q_fp8, scale) tuple!
+        attn_in = residual
+    else:
+        attn_in = self.input_layernorm(hidden_states)
+    attn_out = self.self_attn(positions=positions, hidden_states=attn_in)
+
+    q_mlp, sc_mlp, res_mid = torch.ops.radiance.sandwich_rms_quant(
+        attn_out, res,
+        self.post_attention_layernorm.weight,
+        self.pre_feedforward_layernorm.weight,
+        self.post_attention_layernorm.variance_epsilon,
+        self.pre_feedforward_layernorm.variance_epsilon,
+    )
+    mlp_out = self.mlp((q_mlp, sc_mlp))
+
+    if self._rad_sw_out:
+        q_nxt, sc_nxt, new_h = torch.ops.radiance.sandwich_rms_quant(
+            mlp_out, res_mid,
+            self.post_feedforward_layernorm.weight,
+            self._rad_next_in_w,
+            self.post_feedforward_layernorm.variance_epsilon,
+            self._rad_next_in_eps,
+        )
+        return new_h, (q_nxt, sc_nxt)
+    new_h = res_mid + self.post_feedforward_layernorm(mlp_out)
+    return new_h, res_mid
+
+
+def _install_sandwich_quant(model) -> None:
+    """Install fused sandwich_rms_quant on MuseGlimmerDecoderLayer (aux-tap safe, pp==1)."""
+    import types
+    try:
+        from vllm.distributed import get_pp_group
+        if get_pp_group().world_size > 1:
+            _log("sandwich_quant: pp>1, skipping")
+            return
+    except Exception:
+        return
+    if not hasattr(_ext(), "launch_sandwich_rms_quant"):
+        _log("sandwich_quant: launch_sandwich_rms_quant not built in radiance_mxfp4_fp8.so, skipping")
+        return
+    core = None
+    for m in model.modules():
+        layers = getattr(m, "layers", None)
+        if layers is not None and len(layers) > 0 and type(layers[0]).__name__ == "MuseGlimmerDecoderLayer":
+            core = m
+            break
+    if core is None:
+        return
+    layers = core.layers
+    L = len(layers)
+    # Verify every layer has our Radiance MXFP4 consumer linears
+    for i, layer in enumerate(layers):
+        attn = getattr(layer, "self_attn", None)
+        mlp = getattr(layer, "mlp", None)
+        if attn is None or mlp is None:
+            return
+        if not (_linear_is_ours(getattr(attn, "qkv_proj", None))
+                and _linear_is_ours(getattr(attn, "output_gate_proj", None))
+                and _linear_is_ours(getattr(mlp, "gate_up_proj", None))):
+            _log(f"sandwich_quant: layer {i} consumer linear not on Radiance MXFP4, skipping")
+            return
+    n_mid = 0
+    n_inter = 0
+    for i, layer in enumerate(layers):
+        layer.mlp.gate_up_proj.forward = types.MethodType(_col_parallel_tuple_forward, layer.mlp.gate_up_proj)
+        layer._rad_sw_in = (i > 0)
+        if i > 0:
+            layer.self_attn.qkv_proj.forward = types.MethodType(_col_parallel_tuple_forward, layer.self_attn.qkv_proj)
+            layer.self_attn.output_gate_proj.forward = types.MethodType(
+                _col_parallel_tuple_forward, layer.self_attn.output_gate_proj)
+        if i + 1 < L:
+            nxt = layers[i + 1]
+            layer._rad_sw_out = True
+            layer._rad_next_in_w = nxt.input_layernorm.weight
+            layer._rad_next_in_eps = nxt.input_layernorm.variance_epsilon
+            n_inter += 1
+        else:
+            layer._rad_sw_out = False
+        layer.forward = types.MethodType(_muse_sandwich_forward, layer)
+        n_mid += 1
+    _log(f"sandwich_rms_quant installed on {L} MuseGlimmer layers ({n_mid} mid + {n_inter} inter-layer sites)")
+
+
 def install(model) -> None:
     if SILU_MUL_QUANT and not ENABLED:
         _install_silu_mul_quant(model)
+    if SANDWICH_QUANT and not ENABLED:
+        _install_sandwich_quant(model)
     if not ENABLED:
         return
     try:

@@ -1548,6 +1548,127 @@ __global__ __launch_bounds__(ART) void radiance_add_rms_quant(
   }
 }
 
+// ---- fused Gemma2-style sandwich norm + residual + next norm + per-token fp8 quant -----------
+// Replaces 4 kernels + 3 VRAM round-trips per Muse-Glimmer layer boundary (103 sites/step):
+//   h_post  = GemmaRMSNorm(y, w_post, eps_post)
+//   res_out = res + h_post
+//   h_pre   = GemmaRMSNorm(res_out, w_pre, eps_pre)
+//   q,scale = per-token E4M3 FP8 quant(h_pre)
+// Bit-exact bf16 intermediate rounding at each stage; one workgroup per row.
+template <int ART, bool TILED = false>
+__global__ __launch_bounds__(ART) void radiance_sandwich_rms_quant(
+    const __bf16 *__restrict__ y, const __bf16 *__restrict__ res,
+    const __bf16 *__restrict__ w_post, const __bf16 *__restrict__ w_pre,
+    unsigned char *__restrict__ q, float *__restrict__ scale, __bf16 *__restrict__ res_out,
+    int K, float eps_post, float eps_pre) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  y += (long)row * K; res += (long)row * K; res_out += (long)row * K;
+  if (!TILED) q += (long)row * K;
+  const int mt = row >> 4, lrow = row & 15, kst = K >> 4;
+  constexpr int MAXG = 5;                       // K <= 10240 -> <= 5 groups of 8 per thread
+  const int KV = K >> 3;
+  float sv[MAXG][8];
+  int ng = 0;
+  float ssq1 = 0.f;
+  // Pass 1: load y, compute sum of squares for post-norm
+  for (int g = tid; g < KV; g += ART, ++ng) {
+    ArnqVec8 vy;
+    vy.u4 = ((const uint4 *)y)[g];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float v = (float)vy.h[j];
+      sv[ng][j] = v;
+      ssq1 += v * v;
+    }
+  }
+  __shared__ float lds[ART / 32];
+  for (int o = 16; o; o >>= 1) ssq1 += __shfl_down(ssq1, o);
+  if ((tid & 31) == 0) lds[tid >> 5] = ssq1;
+  __syncthreads();
+  if (tid < ART / 32) {
+    float v = lds[tid];
+    for (int o = ART / 64; o; o >>= 1) v += __shfl_down(v, o);
+    if (tid == 0) lds[0] = v;
+  }
+  __syncthreads();
+  const float inv1 = rsqrtf(lds[0] / (float)K + eps_post);
+  __syncthreads();
+  // Pass 2: apply w_post (+1), add res -> store res_out, accumulate sum of squares for pre-norm
+  float ssq2 = 0.f;
+  int mg = 0;
+  for (int g = tid; g < KV; g += ART, ++mg) {
+    ArnqVec8 vw1, vr, vo;
+    vw1.u4 = ((const uint4 *)w_post)[g];
+    vr.u4 = ((const uint4 *)res)[g];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float hp = (float)(__bf16)(sv[mg][j] * inv1 * ((float)vw1.h[j] + 1.f));
+      __bf16 nrb = (__bf16)((float)vr.h[j] + hp);
+      vo.h[j] = nrb;
+      float nrf = (float)nrb;
+      sv[mg][j] = nrf;
+      ssq2 += nrf * nrf;
+    }
+    ((uint4 *)res_out)[g] = vo.u4;
+  }
+  for (int o = 16; o; o >>= 1) ssq2 += __shfl_down(ssq2, o);
+  if ((tid & 31) == 0) lds[tid >> 5] = ssq2;
+  __syncthreads();
+  if (tid < ART / 32) {
+    float v = lds[tid];
+    for (int o = ART / 64; o; o >>= 1) v += __shfl_down(v, o);
+    if (tid == 0) lds[0] = v;
+  }
+  __syncthreads();
+  const float inv2 = rsqrtf(lds[0] / (float)K + eps_pre);
+  __syncthreads();
+  // Pass 3: apply w_pre (+1), compute row amax for FP8 scale
+  float amax = 0.f;
+  mg = 0;
+  for (int g = tid; g < KV; g += ART, ++mg) {
+    ArnqVec8 vw2;
+    vw2.u4 = ((const uint4 *)w_pre)[g];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float nv = (float)(__bf16)(sv[mg][j] * inv2 * ((float)vw2.h[j] + 1.f));
+      sv[mg][j] = nv;
+      amax = fmaxf(amax, fabsf(nv));
+    }
+  }
+  for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_down(amax, o));
+  if ((tid & 31) == 0) lds[tid >> 5] = amax;
+  __syncthreads();
+  if (tid < ART / 32) {
+    float v = lds[tid];
+    for (int o = ART / 64; o; o >>= 1) v = fmaxf(v, __shfl_down(v, o));
+    if (tid == 0) lds[0] = v;
+  }
+  __syncthreads();
+  const float sc = fmaxf(lds[0] * (1.f / 448.f), 1.f / (448.f * 512.f));
+  const float rs = 1.f / sc;
+  if (tid == 0) scale[row] = sc;
+  // Pass 4: quantize to E4M3 FP8 and store (row-major or fragment-tiled)
+  mg = 0;
+  for (int g = tid; g < KV; g += ART, ++mg) {
+    uint32_tt lo = 0, hi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; j += 2) {
+      float a = fminf(fmaxf(sv[mg][j] * rs, -448.f), 448.f);
+      float b = fminf(fmaxf(sv[mg][j + 1] * rs, -448.f), 448.f);
+      lo |= (__builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0u, false) & 0xffffu) << (j * 8);
+    }
+#pragma unroll
+    for (int j = 4; j < 8; j += 2) {
+      float a = fminf(fmaxf(sv[mg][j] * rs, -448.f), 448.f);
+      float b = fminf(fmaxf(sv[mg][j + 1] * rs, -448.f), 448.f);
+      hi |= (__builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0u, false) & 0xffffu) << ((j - 4) * 8);
+    }
+    if (TILED) ((uint2 *)q)[(mt * kst + (g >> 1)) * 32 + lrow + 16 * (g & 1)] = make_uint2(lo, hi);
+    else ((uint2 *)q)[g] = make_uint2(lo, hi);
+  }
+}
+
 // ---- fused SiLU-mul + per-token fp8 quant ----------------------------------------------------
 // The MLP's activation epilogue: gate_up output [M, 2N] -> silu(gate) * up -> per-token e4m3.
 // Same skeleton and precision contract as radiance_add_rms_quant: every intermediate is rounded
@@ -1770,6 +1891,37 @@ static void launch_add_rms_quant(uintptr_t y, uintptr_t res, uintptr_t w, uintpt
                        (__bf16 *)res_out, K, (float)eps);
 }
 
+static void launch_sandwich_rms_quant(uintptr_t y, uintptr_t res, uintptr_t w_post,
+                                      uintptr_t w_pre, uintptr_t q, uintptr_t scale,
+                                      uintptr_t res_out, int M, int K, double eps_post,
+                                      double eps_pre, uintptr_t stream, int tiled) {
+  if (K > 40 * ARNQ_T || (K & 7)) throw std::runtime_error("radiance_sandwich_rms_quant: K must be 8-aligned and <= 10240");
+  if (tiled) {
+    if (K & 15) throw std::runtime_error("radiance_sandwich_rms_quant: tiled needs K % 16 == 0");
+    if (M >= 2048)
+      hipLaunchKernelGGL((radiance_sandwich_rms_quant<512, true>), dim3(M), dim3(512), 0,
+                         (hipStream_t)stream, (const __bf16 *)y, (const __bf16 *)res,
+                         (const __bf16 *)w_post, (const __bf16 *)w_pre, (unsigned char *)q,
+                         (float *)scale, (__bf16 *)res_out, K, (float)eps_post, (float)eps_pre);
+    else
+      hipLaunchKernelGGL((radiance_sandwich_rms_quant<ARNQ_T, true>), dim3(M), dim3(ARNQ_T), 0,
+                         (hipStream_t)stream, (const __bf16 *)y, (const __bf16 *)res,
+                         (const __bf16 *)w_post, (const __bf16 *)w_pre, (unsigned char *)q,
+                         (float *)scale, (__bf16 *)res_out, K, (float)eps_post, (float)eps_pre);
+    return;
+  }
+  if (M >= 2048)
+    hipLaunchKernelGGL((radiance_sandwich_rms_quant<512>), dim3(M), dim3(512), 0,
+                       (hipStream_t)stream, (const __bf16 *)y, (const __bf16 *)res,
+                       (const __bf16 *)w_post, (const __bf16 *)w_pre, (unsigned char *)q,
+                       (float *)scale, (__bf16 *)res_out, K, (float)eps_post, (float)eps_pre);
+  else
+    hipLaunchKernelGGL((radiance_sandwich_rms_quant<ARNQ_T>), dim3(M), dim3(ARNQ_T), 0,
+                       (hipStream_t)stream, (const __bf16 *)y, (const __bf16 *)res,
+                       (const __bf16 *)w_post, (const __bf16 *)w_pre, (unsigned char *)q,
+                       (float *)scale, (__bf16 *)res_out, K, (float)eps_post, (float)eps_pre);
+}
+
 // GEMM on a fragment-tiled activation (see radiance_mxfp4_fp8_gemm_atiled). The caller decides
 // the layout per tensor (radiance_mxfp4.py a_tiled_*); this only dispatches. Prefill-class M
 // only: the decode kernel reads row-major A, so the Python side never tiles below its band.
@@ -1839,6 +1991,11 @@ PYBIND11_MODULE(radiance_mxfp4_fp8, m) {
         py::arg("y"), py::arg("res"), py::arg("w"), py::arg("q"), py::arg("scale"),
         py::arg("res_out"), py::arg("M"), py::arg("K"), py::arg("eps"), py::arg("stream"),
         py::arg("tiled") = 0);
+  m.def("launch_sandwich_rms_quant", &launch_sandwich_rms_quant,
+        "fused Gemma post-norm + residual-add + pre-norm + per-token e4m3 quant, one WG per row",
+        py::arg("y"), py::arg("res"), py::arg("w_post"), py::arg("w_pre"), py::arg("q"),
+        py::arg("scale"), py::arg("res_out"), py::arg("M"), py::arg("K"), py::arg("eps_post"),
+        py::arg("eps_pre"), py::arg("stream"), py::arg("tiled") = 0);
   // Hand in a torch-owned fp32 buffer for the decode kernel's split-K partials. Call once per
   // worker at weight-load time; the caller must keep the tensor alive.
   m.def("set_decode_scratch", &set_decode_scratch,

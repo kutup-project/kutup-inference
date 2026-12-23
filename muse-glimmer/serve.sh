@@ -60,7 +60,7 @@ if [ ! -d "$R4D_SRC" ]; then
   mv "$tmp" "$R4D_SRC"
 fi
 
-KEY=$(printf '%s-smq' "$IMAGE" | sha256sum | cut -c1-12)
+KEY=$(printf '%s-smq-sw' "$IMAGE" | sha256sum | cut -c1-12)
 BUILD=$STATE/$KEY/build; CACHE=$STATE/$KEY/cache
 HIP_IDS=$(seq -s, 0 $((TP - 1)))
 
