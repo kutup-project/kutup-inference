@@ -496,7 +496,7 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--binary", default="/home/aa/_e/development/kutup-project/kutup-strata/build-hip/src/deepseek41/strata-ds41")
     p.add_argument("--model", required=True)
-    p.add_argument("--tokenizer-dir", default="/home/aa/_e/inference/models/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-Basalt/tokenizer")
+    p.add_argument("--tokenizer-dir", default="/home/aa/_e/inference/models/kutup-ds41-UD-IQ1_M/tokenizer")
     p.add_argument("--profile", default="/home/aa/_e/development/kutup-project/kutup-strata/data/profiles/deepseek41-40x384.prof")
     p.add_argument("--user-profile", default="")
     p.add_argument("--served-model-name", default="DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
