@@ -271,8 +271,24 @@ def _consumers_ok(layer) -> bool:
     return _linear_is_ours(layer.mlp.gate_up_proj)
 
 
+def _row_parallel_tuple_forward(self, input_):
+    """vLLM v0.35+ RowParallelLinear.forward without apply_flattened (which calls input_.ndim on our (q, scale) tuple)."""
+    from vllm.distributed import tensor_model_parallel_all_reduce
+    bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
+    output_parallel = self.quant_method.apply(self, input_, bias=bias_)
+    if self.reduce_results and self.tp_size > 1:
+        output = tensor_model_parallel_all_reduce(output_parallel)
+    else:
+        output = output_parallel
+    if not self.return_bias:
+        return output
+    output_bias = self.bias if self.skip_bias_add else None
+    return output, output_bias
+
+
 def _install_silu_mul_quant(model) -> None:
     """Replace SiluAndMul with _SiluMulQuant on any SwiGLU MLP feeding a Radiance MXFP4 down_proj."""
+    import types
     n_act = 0
     for m in model.modules():
         act = getattr(m, "act_fn", None)
@@ -283,10 +299,13 @@ def _install_silu_mul_quant(model) -> None:
             continue
         if not _linear_is_ours(down):
             continue
+        if not getattr(down, "input_is_parallel", True):
+            continue
         n_part = getattr(down, "input_size_per_partition", 0)
         if n_part <= 0 or (n_part % 16) != 0 or n_part > 20480:
             continue
         m.act_fn = _SiluMulQuant()
+        down.forward = types.MethodType(_row_parallel_tuple_forward, down)
         n_act += 1
     if n_act:
         _log(f"standalone silu_mul_quant installed on {n_act} SwiGLU MLP layers")
