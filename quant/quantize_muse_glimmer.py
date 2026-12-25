@@ -32,6 +32,7 @@ AUX_FILES = (
     "tokenizer_config.json",
     "special_tokens_map.json",
     "LICENSE",
+    "NOTICE",
     "USAGE_POLICY.md",
     "GETTING_STARTED.md",
     ".gitattributes",

@@ -62,11 +62,11 @@ GID_NUM=$(id -g)
 case "$FAMILY" in
   muse-glimmer)
     SCHEME=${SCHEME:-awq-mxfp4}
-    INNER="pip install -q --no-build-isolation --no-deps -e /quark && python3 /quant/quantize_muse_glimmer.py --src /src --dst /dst --scheme $SCHEME --calib-samples $CALIB_SAMPLES --device cuda:0 && chown -R $UID_NUM:$GID_NUM /dst"
+    INNER="PYTHONPATH=/quark:\${PYTHONPATH:-} python3 /quant/quantize_muse_glimmer.py --src /src --dst /dst --scheme $SCHEME --calib-samples $CALIB_SAMPLES --device cuda:0 && chown -R $UID_NUM:$GID_NUM /dst"
     ;;
   qwen4)
     SCHEME=${SCHEME:-mxfp4-fp8attn-bf16ple}
-    INNER="pip install -q --no-build-isolation --no-deps -e /quark && python3 /quant/quantize_qwen4.py --src /src --dst /dst --scheme $SCHEME --device cuda:0 && chown -R $UID_NUM:$GID_NUM /dst"
+    INNER="PYTHONPATH=/quark:\${PYTHONPATH:-} python3 /quant/quantize_qwen4.py --src /src --dst /dst --scheme $SCHEME --device cuda:0 && chown -R $UID_NUM:$GID_NUM /dst"
     ;;
   dflash2)
     SCHEME=${SCHEME:-mxfp4}
