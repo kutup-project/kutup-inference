@@ -23,7 +23,7 @@ TP=$(awk -F, '{print NF}' <<<"$GPUS")
 if [ "$TP" = 1 ]; then
   DRAFTER=${DRAFTER-Muse-Glimmer-1.5-30B-assistant-MXFP4}
   EMBED_HOST=${RADIANCE_EMBED_HOST:-1}
-  KV_DTYPE=${KV_DTYPE:-auto}
+  KV_DTYPE=${KV_DTYPE:-fp8}
   MAXLEN=${MAXLEN:-131072}; MAXSEQS=${MAXSEQS:-4}; CHUNK=${CHUNK:-4096}
 else
   DRAFTER=${DRAFTER-Muse-Glimmer-1.5-30B-assistant-MXFP4}
