@@ -356,37 +356,30 @@ class Qwen3Parser(ParserEngine):
         **kwargs,
     ) -> None:
         chat_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
-        # [radiance] agree with the template about thinking, not just enable_thinking.
-        # The froggeric template also pre-closes </think> in the PROMPT for
-        # reasoning_effort in {none, off} and for auto_disable_thinking_with_tools when
-        # tools are present. This parser only sees the OUTPUT, so a pre-closed block
-        # leaves no </think> to find and every token is filed as reasoning -- content
-        # comes back null and the answer hides in `reasoning`. Decide from the same
-        # kwargs the template read; sniffing the output cannot tell "thinking was off"
-        # from "truncated mid-thought", and the latter must stay reasoning.
-        _radiance_effort = chat_kwargs.get("reasoning_effort")
-        _radiance_effort = (
-            str(_radiance_effort).strip().lower()
-            if _radiance_effort is not None
-            else "medium"
-        )
-        self.thinking_enabled = bool(chat_kwargs.get("enable_thinking", True))
-        if _radiance_effort in ("none", "off"):
-            self.thinking_enabled = False
-        if chat_kwargs.get("auto_disable_thinking_with_tools") and tools:
-            self.thinking_enabled = False
-        kwargs.setdefault(
-            "parser_engine_config",
-            qwen3_config(
-                thinking=self.thinking_enabled,
+        thinking = chat_kwargs.get("enable_thinking", True)
+        if "parser_engine_config" not in kwargs:
+            kwargs["parser_engine_config"] = qwen3_config(
+                thinking=thinking,
                 name=self.CONFIG_NAME,
                 think_start=self.THINK_START,
                 think_end=self.THINK_END,
                 tool_start=self.TOOL_START,
                 tool_end=self.TOOL_END,
                 turn_boundary_tokens=self.TURN_BOUNDARIES,
-            ),
+            )
+        chat_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
+        # [radiance] agree with the template about thinking, not just enable_thinking.
+        _radiance_effort = chat_kwargs.get("reasoning_effort")
+        _radiance_effort = (
+            str(_radiance_effort).strip().lower()
+            if _radiance_effort is not None
+            else "medium"
         )
+        self.thinking_enabled = bool(thinking)
+        if _radiance_effort in ("none", "off"):
+            self.thinking_enabled = False
+        if chat_kwargs.get("auto_disable_thinking_with_tools") and tools:
+            self.thinking_enabled = False
         super().__init__(
             tokenizer,
             tools,

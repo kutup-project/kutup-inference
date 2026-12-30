@@ -5,7 +5,7 @@ container image. It bundles a working ROCm + PyTorch + Triton + AITER + vLLM sta
 patches and custom kernels needed to run vLLM on this card, plus RDNA4-tuned GEMM / attention /
 all-reduce paths and a speculative draft controller.
 
-One command gets you a server with our pre-baked `gfx1201` image (`ghcr.io/kutup-project/kutup-inference-rocm:v0.35.0-gfx1201` — all native MXFP4/FP8/R4D kernels + vLLM `v0.35.0` overlay pre-compiled, zero `git clone` or `hipcc` build wait):
+One command gets you a server with our pre-baked `gfx1201` image (`ghcr.io/kutup-project/kutup-inference-rocm:v0.36.0-gfx1201` — all native MXFP4/FP8/R4D kernels + vLLM `v0.36.0` overlay pre-compiled, zero `git clone` or `hipcc` build wait):
 
 ```bash
 docker run -d --name kutup-muse \
@@ -14,7 +14,7 @@ docker run -d --name kutup-muse \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
   -e ROCR_VISIBLE_DEVICES=0,1 \
   -e RADIANCE_EMBED_HOST=1 -e RADIANCE_DYNAMIC_WIDTH=1 \
-  ghcr.io/kutup-project/kutup-inference-rocm:v0.35.0-gfx1201 \
+  ghcr.io/kutup-project/kutup-inference-rocm:v0.36.0-gfx1201 \
   vllm serve kutup-project/Muse-Glimmer-1.5-30B-Quark-AWQ-MXFP4 \
     --served-model-name Muse-Glimmer-1.5-30B \
     --host 0.0.0.0 --port 8080 \

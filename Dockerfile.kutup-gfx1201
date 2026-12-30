@@ -1,4 +1,4 @@
-# Kutup Inference pre-baked ROCm vLLM v0.35.0 image for AMD Radeon AI PRO R9700 (gfx1201).
+# Kutup Inference pre-baked ROCm vLLM v0.36.0 image for AMD Radeon AI PRO R9700 (gfx1201).
 # Ships pre-compiled native gfx1201 HIP kernels (radiance_mxfp4_fp8.so, radiance_mxfp4_moe.so,
 # radiance_qwen4_hc.so, radiance_qsa.so, radiance_fp8_gemm.so, r4d.so) and the verified
 # Kutup/Radiance vLLM overlay so users can run any recipe with a single `docker run` command.
@@ -6,11 +6,11 @@
 # Build:
 #   docker build -f Dockerfile.kutup-gfx1201 \
 #     --build-context r4d="$HOME/.cache/radiance-libr4d/b9e42ab-rx9" \
-#     -t ghcr.io/kutup-project/kutup-inference-rocm:v0.35.0-gfx1201 .
-FROM vllm/vllm-openai-rocm:v0.35.0
+#     -t ghcr.io/kutup-project/kutup-inference-rocm:v0.36.0-gfx1201 .
+FROM vllm/vllm-openai-rocm:v0.36.0
 
 LABEL org.opencontainers.image.title="kutup-inference-rocm" \
-      org.opencontainers.image.description="Pre-baked vLLM v0.35.0 + native gfx1201 Radiance/Kutup MXFP4/FP8/R4D kernels for AMD Radeon AI PRO R9700" \
+      org.opencontainers.image.description="Pre-baked vLLM v0.36.0 + native gfx1201 Radiance/Kutup MXFP4/FP8/R4D kernels for AMD Radeon AI PRO R9700" \
       org.opencontainers.image.source="https://github.com/kutup-project/kutup-inference" \
       org.opencontainers.image.url="https://inference.kutup.dev" \
       org.opencontainers.image.licenses="Apache-2.0"

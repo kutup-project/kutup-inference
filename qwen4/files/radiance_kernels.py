@@ -204,7 +204,7 @@ def install_attn_config_hook():
         import aiter.ops.triton.attention.unified_attention as UA
     except Exception:
         return
-    if getattr(UA, "_radiance_attn_wrapped", False):
+    if getattr(UA, "_radiance_attn_wrapped", False) or not hasattr(UA, "select_3d_config"):
         return
     FP8 = torch.float8_e4m3fn
     _o3, _o2 = UA.select_3d_config, UA.select_2d_config

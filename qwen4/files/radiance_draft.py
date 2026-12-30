@@ -348,6 +348,9 @@ def install():
     if not DYNAMIC:
         _log("RADIANCE_DYNAMIC_DRAFT=OFF (stock MTP)")
         return
+    import importlib.util
+    if importlib.util.find_spec("vllm.v1.spec_decode.llm_base_proposer") is None:
+        return
     try:
         import radiance_draft_gpu as gpu
         _GPU[0] = gpu

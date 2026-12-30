@@ -1,6 +1,6 @@
 # muse-glimmer: Muse-Glimmer-1.5-30B MXFP4 on AMD Radeon AI PRO R9700 (`gfx1201`)
 
-Serves Meta's **Muse-Glimmer-1.5-30B** (dense 29.8B, Apache 2.0, 1M context, multimodal text+image, `reasoning_effort`, ATEM tool calling) using Kutup's AMD Quark quantizations on one or two Radeon AI PRO R9700 (`gfx1201`) cards with `vllm/vllm-openai-rocm:v0.35.0`, native `radiance_mxfp4_fp8.so` (`281/281` target + drafter linear layers, `0` AITER fallbacks), fused 52-layer `SiluMulQuant`, Radiance's 2-bit Draft/Verify LM head (`0.18 GiB/rank`, lossless exact top-128 rerank), and `r4d.so` 6-bit quantized P2P-BAR all-reduce.
+Serves Meta's **Muse-Glimmer-1.5-30B** (dense 29.8B, Apache 2.0, 1M context, multimodal text+image, `reasoning_effort`, ATEM tool calling) using Kutup's AMD Quark quantizations on one or two Radeon AI PRO R9700 (`gfx1201`) cards with `vllm/vllm-openai-rocm:v0.36.0`, native `radiance_mxfp4_fp8.so` (`281/281` target + drafter linear layers, `0` AITER fallbacks), fused 52-layer `SiluMulQuant`, Radiance's 2-bit Draft/Verify LM head (`0.18 GiB/rank`, lossless exact top-128 rerank), and `r4d.so` 6-bit quantized P2P-BAR all-reduce.
 
 ## Checkpoints
 - **Recommended target (default):** [`kutup-project/Muse-Glimmer-1.5-30B-Quark-AWQ-MXFP4`](https://huggingface.co/kutup-project/Muse-Glimmer-1.5-30B-Quark-AWQ-MXFP4) (`21.7 GiB`, AWQ-smoothed OCP MXFP4 across all 52 language layers; BF16 vision tower + `lm_head`)
@@ -11,7 +11,7 @@ Serves Meta's **Muse-Glimmer-1.5-30B** (dense 29.8B, Apache 2.0, 1M context, mul
 
 ### One-command Docker Run (recommended, no repo clone)
 
-Uses our pre-baked public GHCR image (`ghcr.io/kutup-project/kutup-inference-rocm:v0.35.0-gfx1201`) with all 6 native `gfx1201` HIP kernels + vLLM `v0.35.0` overlay compiled in. Checkpoints pull automatically from Hugging Face into `~/.cache/huggingface`.
+Uses our pre-baked public GHCR image (`ghcr.io/kutup-project/kutup-inference-rocm:v0.36.0-gfx1201`) with all 6 native `gfx1201` HIP kernels + vLLM `v0.36.0` overlay compiled in. Checkpoints pull automatically from Hugging Face into `~/.cache/huggingface`.
 
 ```bash
 # 2× Radeon AI PRO R9700 (TP=2, full 1M ctx, 2.65M VRAM FP8 KV + DFlash-2 MXFP4 K=7)
@@ -21,7 +21,7 @@ docker run -d --name kutup-muse \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
   -e ROCR_VISIBLE_DEVICES=0,1 \
   -e RADIANCE_EMBED_HOST=1 -e RADIANCE_DYNAMIC_WIDTH=1 \
-  ghcr.io/kutup-project/kutup-inference-rocm:v0.35.0-gfx1201 \
+  ghcr.io/kutup-project/kutup-inference-rocm:v0.36.0-gfx1201 \
   vllm serve kutup-project/Muse-Glimmer-1.5-30B-Quark-AWQ-MXFP4 \
     --served-model-name Muse-Glimmer-1.5-30B \
     --host 0.0.0.0 --port 8080 \
@@ -70,5 +70,5 @@ MODEL=Muse-Glimmer-1.5-30B-Quark-MXFP4-FP8Attn ./muse-glimmer/serve.sh    # FP8 
 > **Notes:**
 > - `muse-glimmer/serve.sh` loads `muse-glimmer/radiance.env` and enables `--reasoning-parser muse_glimmer` and `--enable-auto-tool-choice --tool-call-parser muse_glimmer` by default.
 > - On `TP=1`, `RADIANCE_EMBED_HOST=1` is enabled automatically, moving the `2.50 GiB` BF16 `embed_tokens` table to pinned host RAM (bit-exact PCIe gather at `22 GB/s`) so `AWQ-MXFP4` + `assistant-MXFP4` + `156.5K` KV cache fit on a single 32 GB R9700 (`16.0 → 44.0 tok/s`).
-> - `VIDEO=0` (`--limit-mm-per-prompt '{"video":0}'`) is set by default on vLLM `v0.35.0` to avoid the 76,800-token unchunked dummy video profiling spike while keeping full image vision + text enabled.
+> - `VIDEO=0` (`--limit-mm-per-prompt '{"video":0}'`) is set by default on vLLM `v0.36.0` to avoid the 76,800-token unchunked dummy video profiling spike while keeping full image vision + text enabled.
 > - Recommended sampling: `temperature=1.0`, `top_p=0.95`, `top_k=64`, `chat_template_kwargs: {"reasoning_effort": "high"}` (or `"low"` / `"medium"` / `"xhigh"`).
