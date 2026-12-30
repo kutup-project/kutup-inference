@@ -5,12 +5,34 @@ container image. It bundles a working ROCm + PyTorch + Triton + AITER + vLLM sta
 patches and custom kernels needed to run vLLM on this card, plus RDNA4-tuned GEMM / attention /
 all-reduce paths and a speculative draft controller.
 
-One command after the clone gets you a server. You do not build an image, and you do not edit
-anything for a different card count.
+One command gets you a server with our pre-baked `gfx1201` image (`ghcr.io/kutup-project/kutup-inference-rocm:v0.35.0-gfx1201` — all native MXFP4/FP8/R4D kernels + vLLM `v0.35.0` overlay pre-compiled, zero `git clone` or `hipcc` build wait):
 
 ```bash
-git clone https://codeberg.org/ggz14/radiance-vllm-mxfp4 && cd radiance-vllm-mxfp4
-./docker-quickstart.sh   # checks the host, fetches ~40 GiB, starts the server, sends a test request
+docker run -d --name kutup-muse \
+  --privileged --ipc=host --network=host --shm-size=16g \
+  --device=/dev/kfd --device=/dev/dri \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -e ROCR_VISIBLE_DEVICES=0,1 \
+  -e RADIANCE_EMBED_HOST=1 -e RADIANCE_DYNAMIC_WIDTH=1 \
+  ghcr.io/kutup-project/kutup-inference-rocm:v0.35.0-gfx1201 \
+  vllm serve kutup-project/Muse-Glimmer-1.5-30B-Quark-AWQ-MXFP4 \
+    --served-model-name Muse-Glimmer-1.5-30B \
+    --host 0.0.0.0 --port 8080 \
+    --tensor-parallel-size 2 --gpu-memory-utilization 0.80 \
+    --kv-cache-memory-bytes 9750000000 --kv-cache-dtype fp8 \
+    --max-num-seqs 8 --max-num-batched-tokens 8192 \
+    --enable-prefix-caching --limit-mm-per-prompt '{"image":2,"video":0}' \
+    --reasoning-parser muse_glimmer --enable-auto-tool-choice --tool-call-parser muse_glimmer \
+    --speculative-config '{"method":"dflash","model":"kutup-project/Muse-Glimmer-1.5-30B-assistant-MXFP4","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","attention_backend":"TRITON_ATTN","draft_sample_method":"greedy"}'
+```
+
+Interactive `2× R9700` / `1× R9700` + Host RAM KV Offload recipes for **Muse-Glimmer**, **Muse-Glimmer Unbound**, **Qwen4-35B-A3B**, and **MedGemma-27B-IT**: **[inference.kutup.dev](https://inference.kutup.dev)**.
+
+Or clone the repo to run `serve.sh` / customize HIP kernels locally:
+
+```bash
+git clone https://github.com/kutup-project/kutup-inference && cd kutup-inference
+./muse-glimmer/serve.sh   # or ./qwen4/serve.sh / ./medgemma/serve.sh
 ```
 
 Or drive the two scripts it wraps, on podman or docker:

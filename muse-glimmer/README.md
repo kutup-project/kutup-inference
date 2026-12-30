@@ -9,6 +9,34 @@ Serves Meta's **Muse-Glimmer-1.5-30B** (dense 29.8B, Apache 2.0, 1M context, mul
 
 ## Serve
 
+### One-command Docker Run (recommended, no repo clone)
+
+Uses our pre-baked public GHCR image (`ghcr.io/kutup-project/kutup-inference-rocm:v0.35.0-gfx1201`) with all 6 native `gfx1201` HIP kernels + vLLM `v0.35.0` overlay compiled in. Checkpoints pull automatically from Hugging Face into `~/.cache/huggingface`.
+
+```bash
+# 2× Radeon AI PRO R9700 (TP=2, full 1M ctx, 2.65M VRAM FP8 KV + DFlash-2 MXFP4 K=7)
+docker run -d --name kutup-muse \
+  --privileged --ipc=host --network=host --shm-size=16g \
+  --device=/dev/kfd --device=/dev/dri \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -e ROCR_VISIBLE_DEVICES=0,1 \
+  -e RADIANCE_EMBED_HOST=1 -e RADIANCE_DYNAMIC_WIDTH=1 \
+  ghcr.io/kutup-project/kutup-inference-rocm:v0.35.0-gfx1201 \
+  vllm serve kutup-project/Muse-Glimmer-1.5-30B-Quark-AWQ-MXFP4 \
+    --served-model-name Muse-Glimmer-1.5-30B \
+    --host 0.0.0.0 --port 8080 \
+    --tensor-parallel-size 2 --gpu-memory-utilization 0.80 \
+    --kv-cache-memory-bytes 9750000000 --kv-cache-dtype fp8 \
+    --max-num-seqs 8 --max-num-batched-tokens 8192 \
+    --enable-prefix-caching --limit-mm-per-prompt '{"image":2,"video":0}' \
+    --reasoning-parser muse_glimmer --enable-auto-tool-choice --tool-call-parser muse_glimmer \
+    --speculative-config '{"method":"dflash","model":"kutup-project/Muse-Glimmer-1.5-30B-assistant-MXFP4","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","attention_backend":"TRITON_ATTN","draft_sample_method":"greedy"}'
+```
+
+> Add `--kv-offloading-backend native --kv-offloading-size 20` for **~8.1M total FP8 KV** (`+40 GB` DDR5 RAM across `TP=2`). Interactive hardware & RAM offload generator: **[inference.kutup.dev/recipes/muse-glimmer-1.5-30b-mxfp4](https://inference.kutup.dev/recipes/muse-glimmer-1.5-30b-mxfp4/)**.
+
+### From repo (`serve.sh`)
+
 ```bash
 hf download kutup-project/Muse-Glimmer-1.5-30B-Quark-AWQ-MXFP4 \
   --local-dir ~/models/Muse-Glimmer-1.5-30B-Quark-AWQ-MXFP4
