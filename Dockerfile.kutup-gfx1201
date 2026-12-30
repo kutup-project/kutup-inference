@@ -1,0 +1,114 @@
+# Kutup Inference pre-baked ROCm vLLM v0.35.0 image for AMD Radeon AI PRO R9700 (gfx1201).
+# Ships pre-compiled native gfx1201 HIP kernels (radiance_mxfp4_fp8.so, radiance_mxfp4_moe.so,
+# radiance_qwen4_hc.so, radiance_qsa.so, radiance_fp8_gemm.so, r4d.so) and the verified
+# Kutup/Radiance vLLM overlay so users can run any recipe with a single `docker run` command.
+#
+# Build:
+#   docker build -f Dockerfile.kutup-gfx1201 \
+#     --build-context r4d="$HOME/.cache/radiance-libr4d/b9e42ab-rx9" \
+#     -t ghcr.io/kutup-project/kutup-inference-rocm:v0.35.0-gfx1201 .
+FROM vllm/vllm-openai-rocm:v0.35.0
+
+LABEL org.opencontainers.image.title="kutup-inference-rocm" \
+      org.opencontainers.image.description="Pre-baked vLLM v0.35.0 + native gfx1201 Radiance/Kutup MXFP4/FP8/R4D kernels for AMD Radeon AI PRO R9700" \
+      org.opencontainers.image.source="https://github.com/kutup-project/kutup-inference" \
+      org.opencontainers.image.url="https://inference.kutup.dev" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+# 1. Compile all 5 native gfx1201 HIP modules
+COPY radiance_mxfp4_fp8.hip \
+     radiance_mxfp4_moe.hip \
+     radiance_qwen4_hc.hip \
+     radiance_qsa.hip \
+     radiance_fp8_gemm.hip \
+     /tmp/kutup-src/
+
+RUN set -euo pipefail \
+    && SP=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])") \
+    && INC=$(python3 -m pybind11 --includes) \
+    && export ROCM_PATH="${ROCM_PATH:-${SDK_DEV:-/opt/rocm}}" \
+    && for mod in radiance_mxfp4_fp8 radiance_mxfp4_moe radiance_qwen4_hc radiance_qsa radiance_fp8_gemm; do \
+         echo "[kutup-build] hipcc -> ${mod}.so (gfx1201)"; \
+         hipcc -O3 -w -std=c++17 -fPIC -shared --offload-arch=gfx1201 ${INC} \
+           "/tmp/kutup-src/${mod}.hip" -o "${SP}/${mod}.so"; \
+       done \
+    && rm -rf /tmp/kutup-src
+
+# 2. Compile patched libr4d rx9 -> r4d.so (gfx1201)
+COPY --from=r4d . /tmp/r4d-src
+RUN set -euo pipefail \
+    && SP=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])") \
+    && export ROCM_PATH="${ROCM_PATH:-${SDK_DEV:-/opt/rocm}}" \
+    && cd /tmp/r4d-src \
+    && rm -f ./*.o r4d.so \
+    && GFX_ARCH=gfx1201 OUT="${SP}/r4d.so" ./build.sh \
+    && rm -rf /tmp/r4d-src
+
+# Apply and verify the unified Kutup/Radiance v0.35.0 overlay
+COPY qwen4 /tmp/kutup-overlay
+RUN set -euo pipefail \
+    && if [ -f /tmp/kutup-overlay/tunableop_gfx1201_qwen4.csv ]; then \
+         for r in 0 1 2 3; do cp /tmp/kutup-overlay/tunableop_gfx1201_qwen4.csv "/tmp/tunableop_qwen4${r}.csv"; done; \
+       fi \
+    && cd / \
+    && python3 /tmp/kutup-overlay/apply_overlay.py \
+    && python3 /tmp/kutup-overlay/verify_overlay.py \
+    && rm -rf /tmp/kutup-overlay
+
+# Safe gfx1201 defaults shared across Muse-Glimmer, Qwen4, and MedGemma recipes.
+# Model-specific switches (e.g. RADIANCE_EMBED_HOST=1 / RADIANCE_DYNAMIC_WIDTH=1 for Muse)
+# can be passed via `docker run -e ...`.
+ENV HSA_ENABLE_IPC_MODE_LEGACY=0 \
+    VLLM_ROCM_USE_AITER=0 \
+    VLLM_ROCM_USE_AITER_CUSTOM_AR=0 \
+    NCCL_PROTO=Simple \
+    TRITON_CACHE_AUTOTUNING=1 \
+    VLLM_LOGGING_LEVEL=INFO \
+    VLLM_NO_USAGE_STATS=1 \
+    RADIANCE_GFX_ARCH=gfx1201 \
+    PYTORCH_TUNABLEOP_ENABLED=0 \
+    PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:1024 \
+    RADIANCE_USE_R4D=1 \
+    RADIANCE_USE_R4D_AR=1 \
+    RADIANCE_USE_R4D_AR_QUANT=1 \
+    RADIANCE_AR_QBITS=6 \
+    RADIANCE_AR_MAX_KB=114688 \
+    RADIANCE_AR_QNB=96 \
+    RADIANCE_AR_QNT=1024 \
+    RADIANCE_GDN_FUSED_UPDATE=1 \
+    RADIANCE_GDN_FUSED_MAX_ITEMS=32 \
+    RADIANCE_GDN_MERGE_INPROJ=1 \
+    RADIANCE_GDN_NORM_QUANT=1 \
+    RADIANCE_GDN_PATHS=both \
+    RADIANCE_GDN_LAZY=0 \
+    RADIANCE_GDN_EMPTY_OUT=0 \
+    RADIANCE_GDN_STRIDED_GATES=0 \
+    RADIANCE_MXFP4=1 \
+    RADIANCE_MXFP4_W4A8=1 \
+    RADIANCE_MXFP4_W4A8_MIN_M=0 \
+    RADIANCE_MXFP4_DECODE_MAX_M=64 \
+    RADIANCE_MXFP4_DECODE_BK=128 \
+    RADIANCE_MXFP4_DECODE_NT=1 \
+    RADIANCE_MXFP4_EPIFAST=1 \
+    RADIANCE_MXFP4_WPERM=1 \
+    RADIANCE_MXFP4_A_TILED_MIN_M=513 \
+    RADIANCE_MXFP4_TN4_MIN_M=2048 \
+    RADIANCE_MXFP4_MOE=1 \
+    RADIANCE_MXFP4_MOE_MAX_M=64 \
+    RADIANCE_QWEN4_HC=1 \
+    RADIANCE_QWEN4_HC_MAX_M=16 \
+    RADIANCE_FP8_GEMM=1 \
+    RADIANCE_FP8_GEMM_MAX_M=64 \
+    RADIANCE_SKIP_ACT_QDQ=1 \
+    RADIANCE_SILU_MUL_QUANT=1 \
+    RADIANCE_SANDWICH_QUANT=1 \
+    RADIANCE_SKINNY_GEMM=1 \
+    RADIANCE_FAST_DRAFT=1 \
+    RADIANCE_VERIFY_HEAD=1 \
+    RADIANCE_DRAFT_RERANK=128 \
+    RADIANCE_TOPK_TRITON_MIN_ROWS=1 \
+    RADIANCE_QWEN4_AUX_TAP=block_input \
+    RADIANCE_BUSY_PREFILL_MIN_TOKENS=3328
+
+ENTRYPOINT []
+CMD ["vllm", "serve", "--help"]
